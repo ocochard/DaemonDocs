@@ -1893,6 +1893,16 @@ def _safe_src_path(path: str) -> Tuple[Optional[str], Optional[str]]:
 _READ_SOURCE_CHAR_CAP = 4000
 
 
+# Continuation-window budget for read_freebsd_source, per agent stage
+# (draft, each revision, fact-fix; reset in _run_agent). On 2026-12-06
+# the writer took the old "Continue with start_line=N" marker literally
+# and paged whole files window by window, even in a loop: ch11 spent all
+# 80 draft steps on 91 reads (baseline 22) and ch36 overflowed the 131k
+# context. Reads at line 1 are never limited; only continuations are.
+_READ_CONT_PER_FILE = 3
+_READ_CONT_PER_STAGE = 12
+
+
 class ReadFreeBSDSource(Tool):
     """Read source code files from the FreeBSD tree."""
 
@@ -1901,8 +1911,10 @@ class ReadFreeBSDSource(Tool):
         "Read a source file from the FreeBSD source tree. "
         f"Returns up to {_READ_SOURCE_CHAR_CAP} chars of whole lines, "
         "starting at line 1 or at `start_line`. When the file is longer, "
-        "the output ends with a marker naming the start_line to pass "
-        "next. Use relative paths like 'sys/kern/init_main.c' or "
+        "the output ends with a marker naming the next start_line. "
+        "Continuation reads are budgeted per stage: to find one struct, "
+        "function or macro, call resolve_c_definition instead of paging. "
+        "Use relative paths like 'sys/kern/init_main.c' or "
         "'sys/vm/vm_page.c'."
     )
     inputs = {
@@ -1920,6 +1932,15 @@ class ReadFreeBSDSource(Tool):
         },
     }
     output_type = "string"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.reset_run_state()
+
+    def reset_run_state(self) -> None:
+        """Start a fresh continuation budget; called once per agent stage."""
+        self._cont_by_file: Dict[str, int] = {}
+        self._cont_total = 0
 
     def forward(self, path: str, start_line: Optional[int] = None) -> str:
         full, err = _safe_src_path(path)
@@ -1945,6 +1966,20 @@ class ReadFreeBSDSource(Tool):
         if start > total:
             return (f"Error: start_line={start} is past the end of {path} "
                     f"({total} lines)")
+        if start > 1:
+            used_file = self._cont_by_file.get(path, 0)
+            if (used_file >= _READ_CONT_PER_FILE
+                    or self._cont_total >= _READ_CONT_PER_STAGE):
+                return (f"Read budget reached: {used_file} continuation "
+                        f"window(s) of {path} and {self._cont_total} in "
+                        f"total this stage (limits {_READ_CONT_PER_FILE} "
+                        f"per file, {_READ_CONT_PER_STAGE} per stage). "
+                        f"Paging through whole files overflows the context. "
+                        f"Call resolve_c_definition(symbol=...) for the one "
+                        f"definition you need, or write from what you have "
+                        f"already read.")
+            self._cont_by_file[path] = used_file + 1
+            self._cont_total += 1
 
         # Whole lines only, so a verbatim copy never ends mid-token. A
         # single line longer than the cap is still returned (cut) rather
@@ -1964,7 +1999,9 @@ class ReadFreeBSDSource(Tool):
             if not body.endswith("\n"):
                 body += "\n"
             body += (f"... (truncated: {total - end} more lines, "
-                     f"{remaining_chars} chars remain. Continue with "
+                     f"{remaining_chars} chars remain. To find one struct "
+                     f"or function, call resolve_c_definition instead of "
+                     f"paging; to read on only if what you need is below, "
                      f"read_freebsd_source(path='{path}', "
                      f"start_line={end + 1}))")
         return header + body
@@ -2558,7 +2595,7 @@ def _source_snippet(content: str, start: int, end: int,
         shown = text[:cut]
         next_line = first + shown.count("\n") + 1
         text = (shown + f"\n... (truncated at line {next_line - 1}; the "
-                f"definition ends at line {last}. Continue with "
+                f"definition ends at line {last}. The rest is at "
                 f"read_freebsd_source(path='{file_path}', "
                 f"start_line={next_line}))")
     return f"{file_path}:{first}:\n{text}"
@@ -3694,9 +3731,11 @@ def build_chapter_prompt(chapter: dict) -> str:
           `read_freebsd_source(path="sys/sys/foo.h")`, then COPY the
           relevant lines verbatim into the code block. Do not retype
           from memory. read_freebsd_source returns about 4000 chars at a
-          time; when the output ends in a truncation marker, call it
-          again with the `start_line=N` it names (or the line
-          resolve_c_definition reported) to read further.
+          time. Do NOT page through a whole file: continuation reads are
+          budgeted (a few per file per stage). To reach one definition,
+          use resolve_c_definition, or pass the line it reported as
+          `start_line=N`; read on past a truncation marker only when the
+          part you need is below it.
         - For SDT probes, `MALLOC_DEFINE`/`MALLOC_DECLARE` tags, sysctl
           names, and macro names: same rule — verify by reading the
           source before claiming the name exists. If `read_freebsd_source`
@@ -3749,7 +3788,7 @@ def build_chapter_prompt(chapter: dict) -> str:
         use the provided tools: `directory_map(path=...)` for a
         structured summary of one directory (subdirs, file purposes,
         struct/function names), `read_freebsd_source(path=...)` to read
-        a file (`start_line=N` continues past a truncation marker),
+        a file (`start_line=N` jumps to a line; budgeted, do not page),
         `search_books(query=...)` for theory, and
         `resolve_c_definition(symbol=...)` for struct/function lookups.
         If you need to filter the text of a file you've already read,
@@ -4700,6 +4739,11 @@ def _run_agent(agent, label: str, prompt: str,
     are merged in under `label`. Memory is reset on the next `agent.run()`,
     so collection happens here while it's still fresh.
     """
+    # Fresh read budget per stage (read_freebsd_source paging guard).
+    for _tool in getattr(agent, "tools", {}).values():
+        _reset = getattr(_tool, "reset_run_state", None)
+        if callable(_reset):
+            _reset()
     # Fresh interpreter variables per stage — see _reset_executor_state for
     # the stale-`content` failure this prevents.
     _reset_executor_state(agent)
