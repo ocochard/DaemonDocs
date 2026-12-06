@@ -1186,6 +1186,32 @@ def _clean_asciidoc(text: str) -> str:
     return result.strip()
 
 
+# `git log --follow` costs ~28s per file on the FreeBSD tree, and Phase 1b
+# runs it on 17 files: ~8 minutes per run, held under the corpus lock, so
+# three runners started one after another. Worse, 28s sat just under the
+# old 30s timeout: a loaded host timed some files out, the corpus changed,
+# and the whole TF-IDF index was rebuilt. Results are cached per file,
+# keyed by the newest commit touching it (`git rev-list -1`, ~0.5s), so
+# commits elsewhere (e.g. regenerated chapters) do not invalidate them.
+# Only successful lookups are cached.
+_GIT_LOG_TIMEOUT_SEC = 180
+_GIT_LOG_CACHE_FILE = INDEX_DIR / "git_log_cache.json"
+_GIT_LOG_CACHE: Optional[Dict[str, str]] = None
+
+
+def _git_log_cache() -> Dict[str, str]:
+    global _GIT_LOG_CACHE
+    if _GIT_LOG_CACHE is None:
+        try:
+            _GIT_LOG_CACHE = json.loads(
+                _GIT_LOG_CACHE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(_GIT_LOG_CACHE, dict):
+                _GIT_LOG_CACHE = {}
+        except (OSError, ValueError):
+            _GIT_LOG_CACHE = {}
+    return _GIT_LOG_CACHE
+
+
 def _extract_git_log(src_root: str, path: str, max_commits: int = 15) -> str:
     """
     Extract meaningful commit messages for a source file from git log.
@@ -1194,15 +1220,28 @@ def _extract_git_log(src_root: str, path: str, max_commits: int = 15) -> str:
     this file. This gives the agent context on WHY code was written a
     certain way — design decisions, bug fixes, refactoring rationale.
 
-    Uses `git log --follow` to track file renames.
+    Uses `git log --follow` to track file renames. Cached; see
+    _GIT_LOG_TIMEOUT_SEC above.
     """
     full = os.path.join(src_root, path)
+    try:
+        tip = subprocess.run(
+            ["git", "-C", src_root, "rev-list", "-1", "HEAD", "--", full],
+            capture_output=True, text=True, errors="replace", timeout=60,
+        ).stdout.strip()
+    except (subprocess.TimeoutExpired, OSError):
+        tip = ""
+    key = f"{path}:{tip}:{max_commits}" if tip else ""
+    cache = _git_log_cache()
+    if key and key in cache:
+        return cache[key]
     try:
         result = subprocess.run(
             ["git", "-C", src_root, "log", "--follow",
              f"--format=%h%n%s%n%b%n---COMMIT_SEP---",
              "-n", str(max_commits), "--", full],
-            capture_output=True, text=True, errors='replace', timeout=30,
+            capture_output=True, text=True, errors='replace',
+            timeout=_GIT_LOG_TIMEOUT_SEC,
         )
         if result.returncode != 0 or not result.stdout.strip():
             return ""
@@ -1227,12 +1266,39 @@ def _extract_git_log(src_root: str, path: str, max_commits: int = 15) -> str:
                 entry += f"\n  {body.strip()[:300]}"
             entries.append(entry)
 
-        return "\n\n".join(entries[:max_commits])
-    except (subprocess.TimeoutExpired, FileNotFoundError, Exception):
+        text = "\n\n".join(entries[:max_commits])
+        if key and text:
+            # Keep only the newest tip per path so the file cannot grow
+            # without bound, then publish atomically (runners share it).
+            prefix = f"{path}:"
+            for k in [k for k in cache if k.startswith(prefix)]:
+                del cache[k]
+            cache[key] = text
+            try:
+                INDEX_DIR.mkdir(parents=True, exist_ok=True)
+                _atomic_write(str(_GIT_LOG_CACHE_FILE),
+                              json.dumps(cache, indent=1, sort_keys=True))
+            except OSError:
+                pass
+        return text
+    except subprocess.TimeoutExpired:
+        print(f"  ⚠ git log --follow timed out after "
+              f"{_GIT_LOG_TIMEOUT_SEC}s for {path}; omitted this run")
+        return ""
+    except (FileNotFoundError, Exception):
         return ""
 
 
 def extract_freebsd_docs(src_root: str, corpus_file: str) -> int:
+    """Collect the FreeBSD docs and merge them into the corpus (one call).
+
+    main() calls the two halves separately so the slow collection runs
+    outside the corpus lock; see collect_freebsd_docs.
+    """
+    return merge_freebsd_docs(corpus_file, collect_freebsd_docs(src_root))
+
+
+def collect_freebsd_docs(src_root: str) -> List[Tuple[str, str]]:
     """
     Extract FreeBSD man pages (man9), technical papers, kernel docs,
     freebsd-doc handbook articles, and git commit log context
@@ -1246,7 +1312,9 @@ def extract_freebsd_docs(src_root: str, corpus_file: str) -> int:
       - $HOME/freebsd-doc/documentation/content/en/ — Handbook, FAQ, articles (AsciiDoc)
       - git log of key source files — developer commit messages (design rationale)
 
-    Returns the number of documents extracted.
+    Returns (source_label, text) pairs. Reads only the source tree, the
+    doc tree and the git-log cache, never the corpus, so it is safe to run
+    without the corpus lock.
     """
     all_entries = []  # (source_label, text)
 
@@ -1367,7 +1435,16 @@ def extract_freebsd_docs(src_root: str, corpus_file: str) -> int:
             if log_text:
                 label = f"FreeBSD git log: {kp}"
                 all_entries.append((label, log_text))
+    return all_entries
 
+
+def merge_freebsd_docs(corpus_file: str,
+                       all_entries: List[Tuple[str, str]]) -> int:
+    """Replace the corpus's FreeBSD-docs segments with `all_entries`.
+
+    Writes only when the bytes change. Must run under the corpus lock.
+    Returns the number of documents merged.
+    """
     # Write to corpus — first strip any existing FreeBSD docs entries to avoid duplicates
     on_disk = (Path(corpus_file).read_text(encoding="utf-8", errors="ignore")
                if os.path.exists(corpus_file) else None)
@@ -11475,13 +11552,18 @@ def main():
     # Held across all three phases: the corpus and the index on disk are
     # shared with the runner on the other endpoint, and either phase may
     # rewrite them. The index is fully loaded into memory before release.
+    # The slow part of Phase 1b (git log --follow, man9 and handbook
+    # cleaning) only reads the source and doc trees, so it runs before the
+    # lock; three runners used to wait ~8 minutes each for it in turn.
+    print("[Phase 1b-pre] collecting FreeBSD source documentation")
+    freebsd_docs = collect_freebsd_docs(SRC_ROOT)
     with _shared_lock("corpus"):
         # Phase 1: Extract books and build index
         print("[Phase 1] Book corpus extraction")
         corpus_path = build_book_corpus(BOOKS_DIR, force=args.reindex)
 
         print("[Phase 1b] FreeBSD source documentation")
-        extract_freebsd_docs(SRC_ROOT, corpus_path)
+        merge_freebsd_docs(corpus_path, freebsd_docs)
         print()
 
         print("[Phase 2] TF-IDF index")
