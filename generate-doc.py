@@ -122,10 +122,15 @@ MODEL_CONFIG = {
 # This installs a watchdog thread that dumps every thread's Python stack
 # when the main thread stops checking in. Two properties matter:
 #
-#   * It uses `faulthandler.dump_traceback()`, which works even when the
-#     main thread is stuck inside a C-level loop (a regex, a big sort).
-#     A pure-Python timer cannot interrupt those; this can still print
-#     from another thread.
+#   * It still dumps when the main thread is stuck inside a C-level loop
+#     (a regex, a big sort) -- but NOT because the watchdog thread can
+#     print from the side. CPython's `_sre` holds the GIL for the whole
+#     match, so a Python thread is starved exactly when the hang is a
+#     regex; the 6.8-hour hang above is that case. What covers it is
+#     `faulthandler.dump_traceback_later()`: a native timer thread that
+#     needs no GIL. The watchdog re-arms it on every tick to fire a margin
+#     past the Python dump's deadline (see _arm_native_dump), so it only
+#     fires when the Python path could not run.
 #   * It is advisory. It never kills anything — it makes the failure
 #     legible in the chapter log so the next hang takes minutes to
 #     diagnose instead of hours. Killing stays the runner's job, where a
@@ -147,6 +152,13 @@ _hb_lock = threading.Lock()
 _hb_last = time.monotonic()
 _hb_label = "startup"
 _hb_dumped_for: Optional[str] = None
+
+# How far past the Python dump's deadline the native faulthandler timer
+# fires. Must exceed one watchdog tick (15s) plus the endpoint probe
+# (_DECODE_PROBE_GAP_SEC + two 5s urlopen timeouts, ~18s), so a watchdog
+# that is merely busy probing gets to dump or re-arm before the native
+# timer fires a duplicate.
+_HANG_NATIVE_MARGIN_SEC = 60.0
 
 
 def beat(label: Optional[str] = None) -> None:
@@ -244,6 +256,25 @@ def _endpoint_is_decoding() -> bool:
     return (second - first) / _DECODE_PROBE_GAP_SEC >= _DECODE_MIN_RATE
 
 
+def _arm_native_dump(quiet: float) -> None:
+    """(Re-)arm the native faulthandler timer for the current phase.
+
+    Fires `_HANG_NATIVE_MARGIN_SEC` after the Python dump would, measured
+    from the last beat. Each call replaces the previous timer, so as long
+    as the watchdog thread keeps running it keeps pushing the deadline out
+    and the timer never fires; it fires only when the watchdog is starved
+    -- the main thread holding the GIL inside a C-level regex. That dump
+    is raw (no banner, no endpoint check) and bypasses sys.stdout's
+    buffer, so it can land before earlier buffered lines in the log.
+    """
+    timeout = max(_HANG_DUMP_AFTER_SEC - quiet, 0.0) + _HANG_NATIVE_MARGIN_SEC
+    try:
+        faulthandler.dump_traceback_later(timeout, repeat=False,
+                                          file=sys.stdout)
+    except Exception:
+        pass  # e.g. stdout without a fileno; the Python path still works
+
+
 def _hang_watchdog() -> None:
     """Dump stacks when the main thread goes quiet for too long."""
     # _hb_last is assigned below (to credit endpoint progress), which without
@@ -257,7 +288,13 @@ def _hang_watchdog() -> None:
             quiet = time.monotonic() - _hb_last
             label = _hb_label
             already = _hb_dumped_for == label
-        if quiet < _HANG_DUMP_AFTER_SEC or already:
+        if already:
+            # One dump per phase, from either path: do not let the native
+            # timer repeat what the Python path already printed.
+            faulthandler.cancel_dump_traceback_later()
+            continue
+        _arm_native_dump(quiet)
+        if quiet < _HANG_DUMP_AFTER_SEC:
             continue
 
         # Before crying wolf, ask the endpoint whether the MODEL is busy.
@@ -312,7 +349,7 @@ def _hang_watchdog() -> None:
         except Exception:
             pass
         try:
-            faulthandler.dump_traceback()
+            faulthandler.dump_traceback(file=sys.stdout)
         except Exception as exc:  # never let the watchdog kill the run
             print(f"  (stack dump unavailable: {exc})")
         # Chapter logs are redirected to a file, so stdout is block-
@@ -346,6 +383,9 @@ def install_hang_detector() -> None:
               f"min decode rate {_DECODE_MIN_RATE:.2f}/s, "
               f"endpoint liveness via /metrics (n_decode_total={count})")
 
+    # Arm before the first tick, so a C-level hang that starts within the
+    # first 15s (and starves the watchdog from then on) is still covered.
+    _arm_native_dump(0.0)
     t = threading.Thread(target=_hang_watchdog, name="hang-watchdog",
                          daemon=True)
     t.start()
@@ -550,6 +590,12 @@ def resolve_model_provenance(timeout: float = 3.0) -> Dict[str, str]:
     return RESOLVED_PROVENANCE
 
 
+# Prefix of the provenance footer. Also how the corpus builder recognizes
+# our own output when it lands in SRC_ROOT (see _is_daemondocs_generated),
+# so the footer is built from it rather than repeating the literal.
+_GENERATED_FOOTER_MARK = "_Generated by [DaemonDocs]("
+
+
 def _provenance_footer() -> str:
     """Markdown footer recording which LLM produced the document.
 
@@ -561,7 +607,7 @@ def _provenance_footer() -> str:
     build = f" (llama.cpp build `{prov['build_info']}`)" if prov.get("build_info") else ""
     return (
         "\n\n---\n\n"
-        "> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) "
+        f"> {_GENERATED_FOOTER_MARK}https://github.com/ocochard/DaemonDocs) "
         f"on {ts} using model `{prov['model_name']}`{build}. "
         "AI-generated content — verify against source before relying on it._\n"
     )
@@ -595,7 +641,11 @@ SYSCTL_GRAPH = {
     # Override with SYSCTL_GRAPH_PROJECT if your index is named differently.
     "project": os.environ.get(
         "SYSCTL_GRAPH_PROJECT",
-        SRC_ROOT.strip("/").replace("/", "-"),
+        # realpath, not SRC_ROOT as typed: the indexer names the project
+        # after the resolved path, and on FreeBSD HOME is usually a symlink
+        # (/home/X -> /usr/home/X), so the unresolved default
+        # named a project that never exists and silently disabled the check.
+        os.path.realpath(SRC_ROOT).strip("/").replace("/", "-"),
     ),
     "timeout": float(os.environ.get("SYSCTL_GRAPH_TIMEOUT", "30")),
 }
@@ -744,6 +794,52 @@ def _extract_epub(filepath: str) -> List[str]:
     return pages
 
 
+_CORPUS_SOURCE_RE = re.compile(r"### SOURCE: (.+?) ###")
+
+
+def _split_corpus(content: str) -> Tuple[str, List[Tuple[str, str]]]:
+    """Split a corpus into (preamble, [(label, body), ...])."""
+    segments = _CORPUS_SOURCE_RE.split(content)
+    # re.split with one group: [before, label1, body1, label2, body2, ...]
+    pairs = [(segments[i].strip(), segments[i + 1])
+             for i in range(1, len(segments) - 1, 2)]
+    return segments[0], pairs
+
+
+def _corpus_segment(label: str, body: str) -> str:
+    """Render one corpus entry: exactly one blank line, header, body."""
+    return f"\n\n### SOURCE: {label} ###\n\n{body.strip(chr(10))}"
+
+
+def _strip_corpus_sources(content: str, drop) -> str:
+    """Remove every segment whose label satisfies `drop(label)`.
+
+    Shared by both corpus writers. Re-emits the "### SOURCE: X ###"
+    header of each retained segment: re.split() consumes the delimiter,
+    so reassembling from the bare pieces silently destroys every retained
+    header (see CODE_MAP "Corpus/index invariants" #1). Separators are
+    normalized to one blank line so a strip/re-append cycle is a fixed
+    point -- the byte-identical-corpus invariant (#2) depends on it.
+    """
+    preamble, pairs = _split_corpus(content)
+    return preamble.rstrip("\n") + "".join(
+        _corpus_segment(label, body) for label, body in pairs
+        if not drop(label))
+
+
+def _is_daemondocs_generated(text: str) -> bool:
+    """True if `text` is a chapter this script wrote into SRC_ROOT.
+
+    Chapters are written into the source tree (sys/README.md is a
+    candidate output path), and the corpus builder reads from the same
+    tree. Without this check a shipped chapter comes back as "FreeBSD
+    documentation" and the writer grounds the next run in its own past
+    output, hallucinations included. Both markers are checked: the nav
+    banner is added by a later pass, the provenance footer by the writer.
+    """
+    return _AUTO_GEN_BANNER in text or _GENERATED_FOOTER_MARK in text
+
+
 def build_book_corpus(books_dir: str, force: bool = False) -> str:
     """
     Extract text from all books in books_dir.
@@ -775,30 +871,52 @@ def build_book_corpus(books_dir: str, force: bool = False) -> str:
         ".epub": _extract_epub,
     }
 
+    # Unfiltered snapshot of what is on disk right now. Used to decide
+    # whether the final write is a no-op, and to notice a book whose hash
+    # is recorded but whose text is not actually in the corpus.
+    corpus_on_disk = (corpus_file.read_text(encoding="utf-8", errors="ignore")
+                      if corpus_file.exists() else None)
+    labels_on_disk = ({label for label, _ in _split_corpus(corpus_on_disk)[1]}
+                      if corpus_on_disk else set())
+
     all_entries = []  # (book_name, page_text)
+    # Only books whose text is in the corpus get a hash recorded. A hash
+    # recorded for a failed extraction (an encrypted PDF yields 0 pages)
+    # marked the book "unchanged" and skipped it forever.
     current_hashes = {}
+    re_extracted = set()  # basenames whose old corpus text must go
 
     for bp in book_files:
-        h = hashlib.md5(open(bp, "rb").read()[:8192]).hexdigest()
-        current_hashes[bp] = h
+        # Whole file, not the first 8 KB: a re-issued edition or a
+        # corrected scan often keeps the same leading bytes.
+        md5 = hashlib.md5()
+        with open(bp, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                md5.update(block)
+        h = md5.hexdigest()
+        name = os.path.basename(bp)
 
-        if not force and prev_hashes.get(bp) == h:
-            print(f"  skip  {os.path.basename(bp)} (unchanged)")
+        if not force and prev_hashes.get(bp) == h and name in labels_on_disk:
+            print(f"  skip  {name} (unchanged)")
+            current_hashes[bp] = h
             continue
 
-        print(f"  extract {os.path.basename(bp)} ...")
+        print(f"  extract {name} ...")
+        re_extracted.add(name)
         ext = os.path.splitext(bp)[1].lower()
         extractor = extractors.get(ext)
         if extractor:
             pages = extractor(bp)
-            all_entries.extend((os.path.basename(bp), p) for p in pages)
+            all_entries.extend((name, p) for p in pages)
             print(f"         {len(pages)} pages")
+            if pages:
+                current_hashes[bp] = h
 
     # Detect books that were present in a previous run but are gone now.
     # Without this, their text + hash entry would linger in the corpus and
     # in book_hashes.json forever, polluting search results with content
     # the user thought they had removed.
-    deleted_paths = set(prev_hashes.keys()) - set(current_hashes.keys())
+    deleted_paths = set(prev_hashes.keys()) - set(book_files)
     deleted_basenames = {os.path.basename(p) for p in deleted_paths}
     for d in sorted(deleted_basenames):
         print(f"  prune {d} (no longer in {books_dir})")
@@ -810,18 +928,9 @@ def build_book_corpus(books_dir: str, force: bool = False) -> str:
     if not force and corpus_file.exists():
         previous_corpus = corpus_file.read_text(encoding="utf-8", errors="ignore")
 
-    # Unfiltered snapshot of what is on disk right now, used only to decide
-    # whether the final write is a no-op. Kept separate from previous_corpus,
-    # which is "" under --force and is further filtered by drop_sources below.
-    corpus_on_disk = (corpus_file.read_text(encoding="utf-8", errors="ignore")
-                      if corpus_file.exists() else None)
-
     # Sources we don't want carried over from the previous corpus:
     #   - books being re-extracted (will be re-appended below with fresh text)
     #   - books that have been deleted from books_dir (should disappear entirely)
-    re_extracted = {os.path.basename(bp) for bp in book_files
-                    if prev_hashes.get(bp) != current_hashes.get(bp)
-                    or (force and bp in current_hashes)}
     drop_sources = re_extracted | deleted_basenames
 
     # Build the new corpus text in memory so the on-disk write is atomic —
@@ -830,20 +939,15 @@ def build_book_corpus(books_dir: str, force: bool = False) -> str:
     new_corpus_parts = []
     if previous_corpus:
         if drop_sources:
-            # Keep only segments whose source is NOT being dropped.
-            segments = re.split(r"### SOURCE: (.+?) ###", previous_corpus)
-            # segments: [before, source1, text1, source2, text2, ...]
-            kept = segments[0:1]  # leading text before first source
-            for i in range(1, len(segments), 2):
-                src = segments[i].strip()
-                if src not in drop_sources:
-                    kept.append(segments[i])
-                    kept.append(segments[i + 1])
-            previous_corpus = "".join(kept) if kept else ""
+            # Keep only segments whose source is NOT being dropped. Until
+            # this went through the shared helper, the retained segments
+            # were re-appended as bare labels without their header, so one
+            # changed book turned every other book into unindexed text.
+            previous_corpus = _strip_corpus_sources(
+                previous_corpus, lambda src: src in drop_sources)
         new_corpus_parts.append(previous_corpus)
     for book_name, page_text in all_entries:
-        new_corpus_parts.append(f"\n\n### SOURCE: {book_name} ###\n\n")
-        new_corpus_parts.append(page_text)
+        new_corpus_parts.append(_corpus_segment(book_name, page_text))
     # Only write when the bytes changed. _atomic_write renames into place,
     # which always produces a fresh mtime — and get_or_build_index treats a
     # corpus newer than the index as stale, so an unconditional write here
@@ -856,23 +960,88 @@ def build_book_corpus(books_dir: str, force: bool = False) -> str:
     # Atomic write — a Ctrl-C mid-write would otherwise leave a truncated JSON
     # that crashes the next run before it can rebuild.
     _atomic_write(str(hash_file), json.dumps(current_hashes, indent=2))
-    print(f"\n  corpus: {len(all_entries)} pages from {len(current_hashes)} books\n")
+    print(f"\n  corpus: {len(all_entries)} pages from {len(book_files)} books\n")
     return str(corpus_file)
+
+
+# mdoc/man macros whose line carries no prose: page metadata, list and
+# display delimiters, keeps, and reference-block brackets. Every other
+# macro line is rewritten to its arguments by _clean_troff.
+_TROFF_LAYOUT_MACROS = frozenset({
+    "Dd", "Dt", "Os", "Bl", "El", "Bd", "Ed", "Bf", "Ef", "Bk", "Ek",
+    "Fc", "Rs", "Re", "Sm", "Db", "TH", "TP", "RS", "RE", "HP", "PD",
+    "UC", "DT",
+})
+
+# mdoc macros that also appear as ARGUMENTS of another macro line
+# (`.It Dv M_NOWAIT`, `.Op Fl a Ar file`). Unquoted, they are markup and
+# are dropped from the rewritten text.
+_MDOC_CALLABLE = frozenset((
+    "Ac Ad An Ao Ap Aq Ar At Bc Bo Bq Brc Bro Brq Bsx Bx Cm Dc Do Dq Dv "
+    "Dx Ec Em En Eo Er Ev Fa Fl Fn Fr Ft Fx Ic Li Lk Ms Mt Nm No Ns Nx Oc "
+    "Oo Op Ox Pa Pc Pf Po Pq Qc Ql Qo Qq Sc So Sq St Sx Sy Ta Tn Ux Va Vt "
+    "Xc Xo Xr").split())
+
+
+def _troff_macro_text(macro: str, rest: str, page_name: str) -> str:
+    """Rewrite one macro line's arguments to the text it renders.
+
+    `.Fn malloc "size_t size"` -> `malloc size_t size`, `.Xr numa 4` ->
+    `numa(4)`, `.Op Fl a` -> `-a`, and a bare `.Nm` -> the page's name.
+    """
+    toks = [(m.group(1), True) if m.group(2) is None else (m.group(2), False)
+            for m in re.finditer(r'"([^"]*)"?|(\S+)', rest)]
+    out: List[str] = []
+    mode, nargs = macro, 0
+    i = 0
+    while True:
+        tok = toks[i] if i < len(toks) else None
+        punct = (tok is not None and not tok[1]
+                 and re.fullmatch(r"[.,:;()\[\]?!|]", tok[0]) is not None)
+        # A bare Nm (nothing before the next macro, punctuation, or the
+        # end of the line) renders as the page name.
+        if (tok is None or punct or (not tok[1] and tok[0] in _MDOC_CALLABLE)) \
+                and mode == "Nm" and nargs == 0 and page_name:
+            out.append(page_name)
+            nargs = 1
+        if tok is None:
+            break
+        i += 1
+        word, quoted = tok
+        if not quoted and word in _MDOC_CALLABLE:
+            mode, nargs = word, 0
+            continue
+        if not punct:
+            nargs += 1
+            if mode == "Fl":
+                word = "-" + word
+            elif mode == "Xr" and i < len(toks) \
+                    and re.fullmatch(r"\d\w*", toks[i][0]):
+                word = f"{word}({toks[i][0]})"
+                i += 1
+        out.append(word)
+    t = " ".join(out)
+    t = re.sub(r"\s+([.,:;)\]?!])", r"\1", t)
+    return re.sub(r"([(\[])\s+", r"\1", t)
 
 
 def _clean_troff(text: str) -> str:
     """
     Convert troff/groff man page source to readable plain text.
 
-    Handles indentation (.in), paragraph macros (.PP, .LP, .P),
-    section headings (.SH), function names (.Fn), file paths (.Pa),
-    emphasis (.Em), bold (.Bf/.Ef), and removes control requests.
+    Handles indentation (.in), paragraph macros (.PP, .Pp, ...), section
+    headings (.SH/.Sh, .SS/.Ss), and rewrites every other mdoc/man macro
+    line to its arguments (.Fn/.Nm/.Dv/.Fa/.Xr, ...) -- those arguments
+    are the API names, so dropping the line, as this once did, left
+    malloc.9 mentioning `malloc` twice instead of 22 times. Layout-only
+    macros and roff requests are dropped.
 
     Pure Python — no unfmt/mandoc dependency needed.
     """
     lines = text.split("\n")
     cleaned = []
     indent = 0
+    page_name = ""
 
     for line in lines:
         # Handle indentation
@@ -889,58 +1058,60 @@ def _clean_troff(text: str) -> str:
                 indent = int(m.group(1) or 0)
             continue
 
+        # Comments (.\" ...), empty requests, end of macro definitions
+        if re.match(r"^[.'](\s*$|\s*\\\"|\.)", line):
+            continue
+
         # Section headings
-        m = re.match(r"\.SH\s+(.+)", line)
+        m = re.match(r"\.(?:SH|Sh)\s+(.+)", line)
         if m:
-            cleaned.append("\n" + m.group(1).strip().upper() + "\n" + "=" * len(m.group(1)))
+            title = _troff_macro_text("Sh", m.group(1), "")
+            cleaned.append("\n" + title.upper() + "\n" + "=" * len(title))
             continue
 
         # Sub-section headings
-        m = re.match(r"\.SS\s+(.+)", line)
+        m = re.match(r"\.(?:SS|Ss)\s+(.+)", line)
         if m:
-            cleaned.append("\n" + m.group(1).strip() + "\n" + "-" * len(m.group(1)))
+            title = _troff_macro_text("Ss", m.group(1), "")
+            cleaned.append("\n" + title + "\n" + "-" * len(title))
             continue
 
         # Paragraph macros — skip, just add blank line
-        if line.strip() in (".PP", ".LP", ".P", ".np", ".LP0"):
+        if line.strip() in (".PP", ".LP", ".P", ".np", ".LP0", ".Pp", ".Lp"):
             if cleaned and cleaned[-1]:
                 cleaned.append("")
             continue
 
-        # Block formatting
-        if line.strip().startswith(".Bf"):
-            continue
-        if line.strip() in (".Ef", ".Fl", ".Bl -bullet", ".Bl -dash",
-                            ".Bl -item", ".Bl -enum", ".El", ".It"):
-            continue
+        m = re.match(r"^[.'](\S+)\s*(.*)$", line)
+        if m:
+            name, rest = m.groups()
+            # Layout-only macros and lowercase roff requests (.br, .nf,
+            # .sp, .de, ...) render no text.
+            if name in _TROFF_LAYOUT_MACROS or not name[0].isupper() \
+                    and name[0] != "%":
+                continue
+            if name == "Nm" and not page_name:
+                first = re.match(r'\s*"?([^\s",]+)', rest)
+                if first:
+                    page_name = first.group(1)
+            t = _troff_macro_text(name, rest, page_name)
+            if not t.strip():
+                continue  # e.g. a bare `.It`: no text, and no blank line
+        else:
+            t = line
 
-        # Remove other troff requests (lines starting with .)
-        if re.match(r"^\.\w+", line) and not re.match(r"^\.\s*$", line):
-            continue
-
-        # Clean inline macros
-        t = line
+        # Clean inline escapes. The named ones go first: the catch-all
+        # below strips every backslash, so in the old order `\(em` and
+        # friends could never match and survived as "(em".
         t = re.sub(r"\\f[BIPR]", "", t)       # font changes
         t = re.sub(r"\\f\^", "", t)           # font reset
-        t = re.sub(r"\\[fFnPaIcE]*\[?", "", t)  # remaining macro noise
-
-        # Expand common inline macros
-        t = re.sub(r"\.Em\s+(.+)", r"\1", t)     # emphasis
-        t = re.sub(r"\.Fa\s+(.+)", r"\1", t)     # function arg
-        t = re.sub(r"\.Fn\s+(.+)", r"\1", t)     # function name
-        t = re.sub(r"\.Pa\s+(.+)", r"\1", t)     # path
-        t = re.sub(r"\.Sy\s+(.+)", r"\1", t)     # synonym
-        t = re.sub(r"\.Dv\s+(.+)", r"\1", t)     # device/value
-        t = re.sub(r"\.Va\s+(.+)", r"\1", t)     # variable
-        t = re.sub(r"\.Fl\s+(\S+)", r"\1", t)    # flag
-
-        # Remove special characters
-        t = t.replace("\\&", "")    # escaped space
-        t = t.replace("\\~", "~")   # tilde
+        t = t.replace("\\&", "")    # zero-width
+        t = t.replace("\\~", " ")   # non-breaking space
         t = t.replace("\\-", "-")   # hyphen
-        t = t.replace("\\(em", "\"")  # em dash
-        t = t.replace("\\(en", "'")   # en dash
+        t = t.replace("\\(em", "--")  # em dash
+        t = t.replace("\\(en", "-")   # en dash
         t = t.replace("\\(aq", "'")   # apostrophe
+        t = re.sub(r"\\[fFnPaIcE]*\[?", "", t)  # remaining macro noise
 
         # Apply indentation
         if t.strip():
@@ -979,21 +1150,27 @@ def _clean_asciidoc(text: str) -> str:
         # Skip YAML frontmatter delimiters
         if line.strip() == "---":
             continue
-        # Skip role/anchor markers
-        if line.strip().startswith("[[") or line.strip().startswith("[["):
+        # Skip anchor lines: [[anchor]] and the [#anchor] shorthand
+        if line.strip().startswith(("[[", "[#")):
             continue
 
         t = line
         # Remove AsciiDoc section headers (= Header)
         t = re.sub(r"^={1,6}\s+", "", t)
-        # Remove bold/italic markup
-        t = re.sub(r"[*_`]{1,3}([^*_`]+)[*_`]{1,3}", r"\1", t)
+        # Remove bold/italic markup. The markers must sit at word
+        # boundaries and match each other: the old class-based pattern
+        # also matched the underscores INSIDE identifiers, turning
+        # vm_page_alloc into vmpagealloc for the tokenizer.
+        t = re.sub(r"(?<!\w)(\*{1,2}|_{1,2}|`{1,2})(?=\S)(.+?)(?<=\S)\1(?!\w)",
+                   r"\2", t)
         # Remove link syntax [[anchor]], link:url[text], https:url[]
         t = re.sub(r"\[\[.*?\]\]", "", t)
         t = re.sub(r"link:\S+\[([^\]]*)\]", r"\1", t)
         t = re.sub(r"https?://\S+\[\]", "", t)
-        # Remove role markers
-        t = re.sub(r"\[^.*?\]", "", t)
+        # Remove role markers: [.filename]#/etc/rc.conf# -> /etc/rc.conf.
+        # (The old `\[^.*?\]` put an anchor after `[`, so never matched.)
+        t = re.sub(r"\[\.[A-Za-z][\w.-]*\]#([^#\n]*)#", r"\1", t)
+        t = re.sub(r"\[\.[A-Za-z][\w.-]*\]", "", t)
         # Remove list markers
         t = re.sub(r"^(?:[*\-•]|\d+\.)\s+", "", t)
         # Remove inline source code backticks
@@ -1084,6 +1261,8 @@ def extract_freebsd_docs(src_root: str, corpus_file: str) -> int:
                 continue
             try:
                 raw = Path(fpath).read_text(errors="ignore")
+                if _is_daemondocs_generated(raw):
+                    continue
                 text = _clean_troff(raw)
                 if len(text) > 200:  # skip empty/broken pages
                     label = f"FreeBSD man9: {fname}"
@@ -1107,6 +1286,8 @@ def extract_freebsd_docs(src_root: str, corpus_file: str) -> int:
                 else:
                     # Try as plain text
                     text = Path(fpath).read_text(errors="ignore")
+                if _is_daemondocs_generated(text):
+                    continue
                 if len(text) > 200:
                     label = f"FreeBSD paper: {fname}"
                     all_entries.append((label, text))
@@ -1118,7 +1299,8 @@ def extract_freebsd_docs(src_root: str, corpus_file: str) -> int:
     if os.path.isfile(sys_readme):
         try:
             text = Path(sys_readme).read_text(errors="ignore")
-            if len(text) > 100:
+            # A candidate chapter output path: skip it once we wrote it.
+            if len(text) > 100 and not _is_daemondocs_generated(text):
                 all_entries.append(("FreeBSD sys/README.md", text))
         except Exception:
             pass
@@ -1134,7 +1316,7 @@ def extract_freebsd_docs(src_root: str, corpus_file: str) -> int:
                 continue
             try:
                 text = Path(fpath).read_text(errors="ignore")
-                if len(text) > 50:
+                if len(text) > 50 and not _is_daemondocs_generated(text):
                     label = f"FreeBSD kerneldoc: {fname}"
                     all_entries.append((label, text[:3000]))  # limit size
             except Exception:
@@ -1187,48 +1369,35 @@ def extract_freebsd_docs(src_root: str, corpus_file: str) -> int:
                 all_entries.append((label, log_text))
 
     # Write to corpus — first strip any existing FreeBSD docs entries to avoid duplicates
-    if os.path.exists(corpus_file):
-        old_content = Path(corpus_file).read_text(encoding="utf-8", errors="ignore")
-        # Remove existing FreeBSD-sourced entries (man9, paper, Handbook, git log, kerneldoc, sys/README)
-        segments = re.split(r"### SOURCE: (.+?) ###", old_content)
-        kept = [segments[0].rstrip("\n")] if segments else []
-        freebsd_prefixes = ("FreeBSD man9:", "FreeBSD paper:", "FreeBSD Handbook:",
-                            "FreeBSD git log:", "FreeBSD kerneldoc:", "FreeBSD sys/")
-        for i in range(1, len(segments), 2):
-            src = segments[i].strip()
-            if not any(src.startswith(p) for p in freebsd_prefixes):
-                # Re-emit the delimiter, not just the label. re.split() strips
-                # the "### SOURCE: X ###" markers out, so reassembling from the
-                # bare capture groups silently destroyed the header of every
-                # retained (book) segment — after one cycle the whole book
-                # corpus was a single unlabeled blob, un-prunable by
-                # build_book_corpus's drop_sources and unattributable by
-                # search_books.
-                body = segments[i + 1] if i + 1 < len(segments) else ""
-                kept.append(f"\n\n### SOURCE: {src} ###\n\n{body.strip(chr(10))}")
-        old_content = "".join(kept) if kept else ""
+    on_disk = (Path(corpus_file).read_text(encoding="utf-8", errors="ignore")
+               if os.path.exists(corpus_file) else None)
+    # Remove existing FreeBSD-sourced entries (man9, paper, Handbook, git log,
+    # kerneldoc, sys/README). _strip_corpus_sources re-emits the header of
+    # every retained (book) segment; reassembling from re.split()'s bare
+    # pieces once collapsed the whole book corpus into one unlabeled blob,
+    # un-prunable by build_book_corpus's drop_sources and unattributable by
+    # search_books.
+    freebsd_prefixes = ("FreeBSD man9:", "FreeBSD paper:", "FreeBSD Handbook:",
+                        "FreeBSD git log:", "FreeBSD kerneldoc:", "FreeBSD sys/")
+    old_content = _strip_corpus_sources(
+        on_disk or "",
+        lambda src: any(src.startswith(p) for p in freebsd_prefixes))
 
-        # Build the new corpus in memory and only write when the bytes
-        # actually change. Each segment is normalized to exactly one blank
-        # line before its header; previously the strip left the old
-        # separator in place and the re-append added another, growing the
-        # corpus by 2 bytes per run forever (observed at 100 stacked
-        # newlines). That churn changed the file every run, so
-        # get_or_build_index always saw "corpus newer than index" and
-        # rebuilt the ~100MB TF-IDF matrix — and two concurrent runners
-        # (one per LLM endpoint) would race to write the same .npy.
-        new_content = old_content + "".join(
-            f"\n\n### SOURCE: {label} ###\n\n{text.strip(chr(10))}"
-            for label, text in all_entries
-        )
-        if new_content != Path(corpus_file).read_text(encoding="utf-8",
-                                                      errors="ignore"):
-            Path(corpus_file).write_text(new_content, encoding="utf-8")
-    else:
-        with open(corpus_file, "a", encoding="utf-8") as f:
-            for label, text in all_entries:
-                f.write(f"\n\n### SOURCE: {label} ###\n\n")
-                f.write(text)
+    # Build the new corpus in memory and only write when the bytes
+    # actually change. Each segment is normalized to exactly one blank
+    # line before its header; previously the strip left the old
+    # separator in place and the re-append added another, growing the
+    # corpus by 2 bytes per run forever (observed at 100 stacked
+    # newlines). That churn changed the file every run, so
+    # get_or_build_index always saw "corpus newer than index" and
+    # rebuilt the ~100MB TF-IDF matrix — and two concurrent runners
+    # (one per LLM endpoint) would race to write the same .npy.
+    # Atomic: a crash mid-write must not leave a truncated corpus, which
+    # the next run would carry forward as the "previous corpus".
+    new_content = old_content + "".join(
+        _corpus_segment(label, text) for label, text in all_entries)
+    if new_content != on_disk:
+        _atomic_write(str(corpus_file), new_content)
 
     # Count by category
     man_count = sum(1 for l, _ in all_entries if "man9" in l)
@@ -1274,10 +1443,23 @@ class TfidfIndex:
     CHUNK_SIZE = 1200
     CHUNK_OVERLAP = 200
 
+    # On-disk format version, recorded in the meta JSON. Bump it whenever
+    # the saved layout changes so an old index fails load() and rebuilds
+    # instead of crashing or searching garbage. v2 = sparse CSR (.npz);
+    # v1 (no field) was a dense float32 .npy -- 746 MB for a matrix that
+    # is >99% zeros.
+    FORMAT_VERSION = 2
+
     def __init__(self):
         self.chunks = []        # list of (source_label, text)
         self.vocab = {}         # term → col_index
-        self.tf_idf_matrix = None  # numpy 2darray, rows=chunks
+        # TF-IDF matrix in CSR form, rows=chunks, rows L2-normalized:
+        # row r's nonzeros are data[indptr[r]:indptr[r+1]] at columns
+        # indices[indptr[r]:indptr[r+1]]. Plain numpy, no scipy.
+        self.indptr = None      # int64, len n_rows + 1
+        self.indices = None     # int32 column per nonzero
+        self.data = None        # float32 value per nonzero
+        self._row_ids = None    # int32 row per nonzero (search helper)
         self.sources = []       # parallel list of source labels
 
     @staticmethod
@@ -1298,13 +1480,51 @@ class TfidfIndex:
 
     @staticmethod
     def _split_by_git_commits(text: str) -> List[str]:
-        """Split git log text by commit entries (hash on its own line)."""
-        parts = re.split(r'\n(?=[0-9a-f]{7,})', text)
+        """Split git log text by commit entries.
+
+        _extract_git_log writes each entry as "  <hash>: <subject>", so
+        the hash is indented and followed by a colon. The old pattern
+        wanted the hash flush against the newline, never matched, and
+        left every log as one oversized chunk.
+        """
+        parts = re.split(r'\n(?=[ \t]*[0-9a-f]{7,}:)', text)
         return [p.strip() for p in parts if len(p.strip()) > 50]
 
     @staticmethod
+    def _split_oversized(para: str, max_size: int) -> List[str]:
+        """Cut one paragraph into pieces of at most ~max_size chars.
+
+        Cuts at the last whitespace in the second half of the window, or
+        hard at max_size when there is none. A short tail (<100 chars,
+        which _chunk_text would discard) is folded into the previous piece.
+        """
+        pieces = []
+        while len(para) > max_size:
+            cut = max(para.rfind(c, max_size // 2, max_size + 1)
+                      for c in " \n\t")
+            if cut <= 0:
+                cut = max_size
+            pieces.append(para[:cut].rstrip())
+            para = para[cut:].lstrip()
+        if para:
+            if pieces and len(para) < 100:
+                pieces[-1] += " " + para
+            else:
+                pieces.append(para)
+        return pieces
+
+    @staticmethod
     def _merge_paragraphs(paragraphs: List[str], max_size: int) -> List[str]:
-        """Merge paragraphs into chunks up to max_size chars, keeping boundaries."""
+        """Merge paragraphs into chunks up to max_size chars, keeping boundaries.
+
+        A paragraph longer than max_size is cut first (_split_oversized);
+        merging alone never split one, so whole AsciiDoc sections and git
+        logs became single chunks of many KB, far past the size the
+        TF-IDF scoring and the 600-char search excerpt assume.
+        """
+        paragraphs = [piece for p in paragraphs
+                      for piece in (TfidfIndex._split_oversized(p, max_size)
+                                    if len(p) > max_size else [p])]
         if not paragraphs:
             return []
         chunks = []
@@ -1379,11 +1599,9 @@ class TfidfIndex:
 
         # Build vocabulary
         doc_freq: Dict[str, int] = {}
-        chunk_terms: List[set] = []
 
         for _, chunk in self.chunks:
             terms = set(self._tokenize(chunk))
-            chunk_terms.append(terms)
             for t in terms:
                 doc_freq[t] = doc_freq.get(t, 0) + 1
 
@@ -1396,27 +1614,43 @@ class TfidfIndex:
         }
         print(f"  vocabulary: {len(self.vocab)} terms, {len(self.chunks)} chunks")
 
-        # Build TF-IDF matrix
-        matrix = np.zeros((n, len(self.vocab)), dtype=np.float32)
-        for row, terms in enumerate(chunk_terms):
+        # Build the TF-IDF matrix directly in CSR form, one row at a time.
+        indptr = [0]
+        indices: List[np.ndarray] = []
+        data: List[np.ndarray] = []
+        for row in range(n):
             tf: Dict[str, int] = {}
             for t in self._tokenize(self.chunks[row][1]):
                 if t in self.vocab:
                     tf[t] = tf.get(t, 0) + 1
-            for t, count in tf.items():
-                col = self.vocab[t]
-                idf = math.log(n / (1 + doc_freq[t])) + 1
-                matrix[row, col] = count * idf
-
-        # L2 normalize rows
-        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-        norms[norms == 0] = 1
-        self.tf_idf_matrix = matrix / norms
+            cols = sorted((self.vocab[t], t) for t in tf)
+            vals = np.array(
+                [tf[t] * (math.log(n / (1 + doc_freq[t])) + 1)
+                 for _, t in cols], dtype=np.float32)
+            # L2 normalize the row (an all-zero row stays empty)
+            norm = np.linalg.norm(vals) if len(vals) else 0
+            if norm:
+                vals = vals / norm
+            indices.append(np.array([c for c, _ in cols], dtype=np.int32))
+            data.append(vals)
+            indptr.append(indptr[-1] + len(cols))
+        self._set_csr(
+            np.array(indptr, dtype=np.int64),
+            np.concatenate(indices) if indices else np.zeros(0, np.int32),
+            np.concatenate(data) if data else np.zeros(0, np.float32))
         self.sources = [s for s, _ in self.chunks]
+
+    def _set_csr(self, indptr: np.ndarray, indices: np.ndarray,
+                 data: np.ndarray) -> None:
+        self.indptr = indptr
+        self.indices = indices
+        self.data = data
+        self._row_ids = np.repeat(np.arange(len(indptr) - 1, dtype=np.int32),
+                                  np.diff(indptr))
 
     def search(self, query: str, top_k: int = 4) -> List[Tuple[str, str]]:
         """Return list of (source, chunk_text) most similar to query."""
-        if self.tf_idf_matrix is None or not self.vocab:
+        if self.data is None or not self.vocab:
             return []
 
         qvec = np.zeros(len(self.vocab), dtype=np.float32)
@@ -1429,7 +1663,11 @@ class TfidfIndex:
             return []
         qvec /= norm
 
-        scores = self.tf_idf_matrix @ qvec
+        # Sparse matrix-vector product: each nonzero contributes
+        # value * qvec[column] to its row's score.
+        scores = np.bincount(self._row_ids,
+                             weights=self.data * qvec[self.indices],
+                             minlength=len(self.indptr) - 1)
         top_idx = np.argsort(-scores)[:top_k]
 
         results = []
@@ -1441,39 +1679,50 @@ class TfidfIndex:
     def save(self, path: str):
         """Atomically persist the index.
 
-        np.save and the meta JSON go to temp paths first, then both get
-        renamed into place. If anything fails partway, leftover temp files
-        are removed and the previous on-disk index (if any) stays intact.
+        The CSR arrays (.npz) and the meta JSON go to temp paths first, then
+        both get renamed into place. If anything fails partway, leftover
+        temp files are removed and the previous on-disk index (if any)
+        stays intact.
 
-        This matters because a corrupted matrix.npy or truncated meta.json
+        This matters because a corrupted matrix file or truncated meta.json
         would silently produce empty book-search results on the next run —
         chapters would be generated with no book grounding and the only
         symptom would be visibly worse output.
         """
         path = str(path)
-        matrix_path = f"{path}_matrix.npy"
+        matrix_path = f"{path}_matrix.npz"
         meta_path = f"{path}_meta.json"
         matrix_tmp = f"{matrix_path}.tmp.{os.getpid()}"
         meta_tmp = f"{meta_path}.tmp.{os.getpid()}"
 
-        # np.save auto-appends ".npy" if the path doesn't already end in it,
-        # so we write to a path that already does — otherwise os.replace below
-        # would look for the wrong filename and fail.
-        matrix_tmp_actual = matrix_tmp + ".npy"
+        indptr = self.indptr if self.indptr is not None \
+            else np.zeros(1, dtype=np.int64)
+        indices = self.indices if self.indices is not None \
+            else np.zeros(0, dtype=np.int32)
+        data = self.data if self.data is not None \
+            else np.zeros(0, dtype=np.float32)
 
         try:
-            # np.save needs a real file path — write to a temp, then rename.
-            np.save(matrix_tmp, self.tf_idf_matrix)
+            # A file object, not a path: np.savez appends ".npz" to a path
+            # that does not already end in it, and os.replace below would
+            # then look for the wrong filename.
+            with open(matrix_tmp, "wb") as f:
+                np.savez(f, indptr=indptr, indices=indices, data=data,
+                         shape=np.array([len(indptr) - 1, len(self.vocab)],
+                                        dtype=np.int64))
+                f.flush()
+                os.fsync(f.fileno())
             # _atomic_write handles the meta JSON (fsync + os.replace).
             _atomic_write(meta_path, json.dumps({
+                "version": self.FORMAT_VERSION,
                 "vocab": self.vocab,
                 "chunks": self.chunks,
                 "sources": self.sources,
             }))
             # If meta wrote successfully, swap in the matrix.
-            os.replace(matrix_tmp_actual, matrix_path)
+            os.replace(matrix_tmp, matrix_path)
         except Exception:
-            for tmp in (matrix_tmp, matrix_tmp_actual, meta_tmp):
+            for tmp in (matrix_tmp, meta_tmp):
                 if os.path.exists(tmp):
                     try:
                         os.remove(tmp)
@@ -1481,29 +1730,41 @@ class TfidfIndex:
                         pass
             raise
 
+        # The v1 dense matrix is never read again and is ~750 MB.
+        try:
+            os.remove(f"{path}_matrix.npy")
+        except OSError:
+            pass
+
     def load(self, path: str) -> bool:
         """Load a saved index and validate it. Returns True on success.
 
         Returns False (instead of raising or returning a half-loaded index)
         when:
           - either file is missing
-          - the .npy is unreadable / truncated
+          - the .npz is unreadable / truncated
           - the JSON is malformed
-          - the matrix shape is inconsistent with the meta
+          - the meta's format version is not FORMAT_VERSION (an index
+            written by an older layout rebuilds rather than crashes)
+          - the CSR arrays are malformed or inconsistent with the meta
             (vocab size != n_columns, n_rows != len(chunks) != len(sources))
 
         The caller should treat False as "rebuild from corpus" rather than
         carrying on with empty searches.
         """
         path = str(path)
-        matrix_path = f"{path}_matrix.npy"
+        matrix_path = f"{path}_matrix.npz"
         meta_path = f"{path}_meta.json"
 
         if not (os.path.exists(matrix_path) and os.path.exists(meta_path)):
             return False
 
         try:
-            matrix = np.load(matrix_path)
+            with np.load(matrix_path, allow_pickle=False) as z:
+                indptr = z["indptr"]
+                indices = z["indices"]
+                data = z["data"]
+                shape = z["shape"]
         except Exception as e:
             print(f"  ⚠ index matrix unreadable ({e}) — will rebuild")
             return False
@@ -1512,6 +1773,13 @@ class TfidfIndex:
             meta = json.loads(Path(meta_path).read_text())
         except Exception as e:
             print(f"  ⚠ index meta unreadable ({e}) — will rebuild")
+            return False
+
+        if not isinstance(meta, dict) \
+                or meta.get("version") != self.FORMAT_VERSION:
+            got = meta.get("version", 1) if isinstance(meta, dict) else "?"
+            print(f"  ⚠ index format v{got}, expected "
+                  f"v{self.FORMAT_VERSION} — will rebuild")
             return False
 
         vocab = meta.get("vocab")
@@ -1523,11 +1791,17 @@ class TfidfIndex:
             print("  ⚠ index meta has unexpected types — will rebuild")
             return False
 
-        if matrix.ndim != 2:
-            print(f"  ⚠ index matrix has wrong rank {matrix.ndim} — will rebuild")
+        if shape.shape != (2,) or indptr.ndim != 1 or indices.ndim != 1 \
+                or data.ndim != 1 or len(indptr) != int(shape[0]) + 1 \
+                or indptr[0] != 0 or indptr[-1] != len(indices) \
+                or len(indices) != len(data) \
+                or np.any(np.diff(indptr) < 0) \
+                or (len(indices) and (indices.min() < 0
+                                      or indices.max() >= int(shape[1]))):
+            print("  ⚠ index matrix is not a valid CSR — will rebuild")
             return False
 
-        n_rows, n_cols = matrix.shape
+        n_rows, n_cols = int(shape[0]), int(shape[1])
         if n_rows != len(chunks) or n_rows != len(sources) or n_cols != len(vocab):
             print(
                 f"  ⚠ index shape mismatch "
@@ -1537,7 +1811,7 @@ class TfidfIndex:
             )
             return False
 
-        self.tf_idf_matrix = matrix
+        self._set_csr(indptr, indices, data)
         self.vocab = vocab
         self.chunks = chunks
         self.sources = sources
@@ -1549,15 +1823,15 @@ def get_or_build_index(corpus_path: str, force: bool = False) -> TfidfIndex:
 
     Rebuilds when:
       - `force` is True (caller asked for a clean rebuild), or
-      - the matrix .npy is missing, or
+      - the matrix .npz is missing, or
       - the corpus on disk is newer than the saved matrix (incremental
         runs that added/removed books would otherwise reuse a stale
         index that doesn't reflect the new corpus), or
-      - the saved index fails any validation check (corrupt .npy,
-        malformed meta, shape mismatch).
+      - the saved index fails any validation check (corrupt .npz,
+        malformed meta, old format version, shape mismatch).
     """
     index_path = INDEX_DIR / "tfidf_index"
-    matrix_file = Path(f"{index_path}_matrix.npy")
+    matrix_file = Path(f"{index_path}_matrix.npz")
 
     if not force and matrix_file.exists():
         # If the corpus is newer than the saved index, the index is
@@ -1613,42 +1887,116 @@ def _safe_src_path(path: str) -> Tuple[Optional[str], Optional[str]]:
     return None, f"Error: '{path}' resolves outside the source tree"
 
 
+# Characters returned per read_freebsd_source call. Large headers do not fit
+# (`struct proc` starts at byte 27099 of sys/sys/proc.h), so the tool reads a
+# window of whole lines and the truncation marker says how to fetch the next.
+_READ_SOURCE_CHAR_CAP = 4000
+
+
 class ReadFreeBSDSource(Tool):
     """Read source code files from the FreeBSD tree."""
 
     name = "read_freebsd_source"
     description = (
         "Read a source file from the FreeBSD source tree. "
-        "Returns up to 4000 chars. Use relative paths like "
-        "'sys/kern/init_main.c' or 'sys/vm/vm_page.c'."
+        f"Returns up to {_READ_SOURCE_CHAR_CAP} chars of whole lines, "
+        "starting at line 1 or at `start_line`. When the file is longer, "
+        "the output ends with a marker naming the start_line to pass "
+        "next. Use relative paths like 'sys/kern/init_main.c' or "
+        "'sys/vm/vm_page.c'."
     )
     inputs = {
         "path": {
             "type": "string",
             "description": "Path relative to FreeBSD src root",
-        }
+        },
+        "start_line": {
+            "type": "integer",
+            "description": "Optional: 1-based line to start reading from "
+                           "(e.g. the line resolve_c_definition reports, "
+                           "or the one named in a truncation marker). "
+                           "Defaults to 1.",
+            "nullable": True,
+        },
     }
     output_type = "string"
 
-    def forward(self, path: str) -> str:
+    def forward(self, path: str, start_line: Optional[int] = None) -> str:
         full, err = _safe_src_path(path)
         if err:
             return err
         try:
             if not os.path.exists(full):
-                # Try glob for partial matches
-                candidates = glob.glob(full.replace("*", "*"))
-                if candidates:
-                    return f"File not found at exact path, similar files:\n" + "\n".join(
-                        os.path.relpath(c, SRC_ROOT) for c in candidates[:10]
-                    )
-                return f"Error: '{path}' not found in {SRC_ROOT}"
+                return self._not_found(path, full)
             content = Path(full).read_text(errors="ignore")
-            if len(content) > 4000:
-                content = content[:4000] + "\n... (truncated)"
-            return f"--- {path} ---\n" + content
         except Exception as e:
             return f"Error reading {path}: {e}"
+
+        try:
+            start = int(start_line) if start_line not in (None, "") else 1
+        except (TypeError, ValueError):
+            return (f"Error: start_line must be an integer line number, "
+                    f"got {start_line!r}")
+        start = max(start, 1)
+        lines = content.splitlines(keepends=True)
+        total = len(lines)
+        if start == 1 and len(content) <= _READ_SOURCE_CHAR_CAP:
+            return f"--- {path} ---\n" + content
+        if start > total:
+            return (f"Error: start_line={start} is past the end of {path} "
+                    f"({total} lines)")
+
+        # Whole lines only, so a verbatim copy never ends mid-token. A
+        # single line longer than the cap is still returned (cut) rather
+        # than making no progress.
+        out, used, end = [], 0, start - 1
+        while end < total:
+            ln = lines[end]
+            if out and used + len(ln) > _READ_SOURCE_CHAR_CAP:
+                break
+            out.append(ln[:_READ_SOURCE_CHAR_CAP])
+            used += len(ln)
+            end += 1
+        body = "".join(out)
+        header = f"--- {path} (lines {start}-{end} of {total}) ---\n"
+        if end < total:
+            remaining_chars = sum(len(ln) for ln in lines[end:])
+            if not body.endswith("\n"):
+                body += "\n"
+            body += (f"... (truncated: {total - end} more lines, "
+                     f"{remaining_chars} chars remain. Continue with "
+                     f"read_freebsd_source(path='{path}', "
+                     f"start_line={end + 1}))")
+        return header + body
+
+    @staticmethod
+    def _not_found(path: str, full: str) -> str:
+        """Suggest near-miss files for a path that does not exist.
+
+        Globs the parent directory for the basename's stem (a wildcard in
+        the request is honoured as-is). Results are reported relative to
+        the *resolved* root: `full` is realpath'd by `_safe_src_path`, so a
+        relpath against an unresolved SRC_ROOT that sits behind a symlink
+        (/home -> /usr/home) would leak `../../usr/home/...` paths.
+        """
+        root = os.path.realpath(SRC_ROOT)
+        if any(ch in path for ch in "*?["):
+            pattern = full
+        else:
+            stem = os.path.splitext(os.path.basename(full))[0]
+            pattern = (os.path.join(os.path.dirname(full),
+                                    glob.escape(stem) + "*")
+                       if stem else "")
+        candidates = []
+        if pattern:
+            for c in sorted(glob.glob(pattern)):
+                rc = os.path.realpath(c)
+                if rc.startswith(root + os.sep):
+                    candidates.append(os.path.relpath(rc, root))
+        if candidates:
+            return ("File not found at exact path, similar files:\n"
+                    + "\n".join(candidates[:10]))
+        return f"Error: '{path}' not found in {SRC_ROOT}"
 
 
 class SearchBooks(Tool):
@@ -1723,7 +2071,11 @@ class ExploreTree(Tool):
                 fp = os.path.join(full, e)
                 kind = "📁" if os.path.isdir(fp) else "📄"
                 entries.append(f"  {kind} {e}")
+            extra = len(entries) - 80
             entries = entries[:80]
+            if extra > 0:
+                # Silent truncation reads as "the directory ends here".
+                entries.append(f"  (+{extra} more entries not shown)")
             return f"--- {path} ---\n" + "\n".join(entries)
         except Exception as e:
             return f"Error listing {path}: {e}"
@@ -1740,6 +2092,7 @@ _DIRMAP_FILE_LIMIT = 60     # max .c/.h files summarised per call
 _DIRMAP_FILE_SIZE_CAP = 256 * 1024   # skip giant generated files
 _DIRMAP_NAMES_PER_FILE = 6  # max symbols listed per file
 _DIRMAP_HEADER_COMMENT_CAP = 240
+_DIRMAP_SHORT_PURPOSE_CAP = 80  # purpose length when the full map overflows
 
 
 def _file_header_comment(text: str) -> str:
@@ -1966,13 +2319,31 @@ class DirectoryMap(Tool):
             except Exception:
                 pass  # Makefile read failure is non-fatal
 
-        files_listed = 0
         files_skipped_size = 0
+        # Each file can be rendered at several levels of detail (see
+        # `tiers` below) so the output cap can be met by
+        # shrinking entries instead of cutting the listing mid-file. The
+        # old code appended the "+N more"/"skipped" notes and THEN sliced
+        # at _DIRMAP_OUTPUT_CAP, which cut the notes off and silently
+        # dropped every file after the cut (sys/vm: 33 of 52 shown, ending
+        # at vm_object.c, so vm_page.c/vm_pageout.c never appeared).
+        def _render(name, size, header, structs, funcs,
+                    purpose_cap, names_cap):
+            out = f"\n  {name} ({size} bytes)"
+            if header and purpose_cap:
+                if len(header) > purpose_cap:
+                    header = header[:purpose_cap].rstrip() + "…"
+                out += f"\n    purpose: {header}"
+            for label, names in (("structs", structs), ("functions", funcs)):
+                if names:
+                    show = names[:names_cap]
+                    extra = (f" (+{len(names) - len(show)} more)"
+                             if len(names) > len(show) else "")
+                    out += f"\n    {label}: " + ", ".join(show) + extra
+            return out
+
+        file_info = []
         if c_h_files:
-            out_lines.append(
-                f"\nSource files ({len(c_h_files)} .c/.h, "
-                f"showing up to {_DIRMAP_FILE_LIMIT}):"
-            )
             for name in c_h_files[:_DIRMAP_FILE_LIMIT]:
                 fp = os.path.join(full, name)
                 try:
@@ -1986,41 +2357,67 @@ class DirectoryMap(Tool):
                     text = Path(fp).read_text(errors="ignore")
                 except Exception:
                     continue
-                header = _file_header_comment(text)
                 structs, funcs = _dirmap_extract_names(text)
-                line = f"\n  {name} ({size} bytes)"
-                if header:
-                    line += f"\n    purpose: {header}"
-                if structs:
-                    s_show = structs[:_DIRMAP_NAMES_PER_FILE]
-                    s_extra = (
-                        f" (+{len(structs) - len(s_show)} more)"
-                        if len(structs) > len(s_show) else ""
-                    )
-                    line += "\n    structs: " + ", ".join(s_show) + s_extra
-                if funcs:
-                    f_show = funcs[:_DIRMAP_NAMES_PER_FILE]
-                    f_extra = (
-                        f" (+{len(funcs) - len(f_show)} more)"
-                        if len(funcs) > len(f_show) else ""
-                    )
-                    line += "\n    functions: " + ", ".join(f_show) + f_extra
-                out_lines.append(line)
-                files_listed += 1
+                file_info.append(
+                    (name, size, _file_header_comment(text), structs, funcs))
 
-            if files_skipped_size:
+        # The notes are built first and their size reserved, so they always
+        # survive. The "not shown" count is only known after fitting, so
+        # reserve room for its worst-case wording.
+        notes = []
+        if files_skipped_size:
+            notes.append(
+                f"\n({files_skipped_size} file(s) skipped: too large — "
+                f"call read_freebsd_source explicitly if needed)"
+            )
+        over_limit = max(len(c_h_files) - _DIRMAP_FILE_LIMIT, 0)
+        prefix = "\n".join(out_lines)
+        budget = (_DIRMAP_OUTPUT_CAP - len(prefix) - sum(len(n) + 1 for n in notes)
+                  - 200)  # source-files header + "not shown" note
+        # (purpose cap, names per list, label for the header) per tier.
+        tiers = (
+            (_DIRMAP_HEADER_COMMENT_CAP, _DIRMAP_NAMES_PER_FILE, ""),
+            (_DIRMAP_SHORT_PURPOSE_CAP, _DIRMAP_NAMES_PER_FILE,
+             "purpose comments shortened"),
+            (0, _DIRMAP_NAMES_PER_FILE, "purpose comments omitted"),
+            (0, 3, "purpose comments omitted, 3 names per list"),
+        )
+        chosen: List[str] = []
+        detail = ""
+        for purpose_cap, names_cap, detail in tiers:
+            chosen = [_render(*fi, purpose_cap, names_cap) for fi in file_info]
+            if sum(len(c) + 1 for c in chosen) <= budget:
+                break
+        else:
+            # Even the most compact form does not fit: keep whole entries
+            # only, and let the "not shown" note count the rest.
+            kept, used = [], 0
+            for c in chosen:
+                if used + len(c) + 1 > budget:
+                    break
+                kept.append(c)
+                used += len(c) + 1
+            chosen = kept
+        not_shown = over_limit + (len(file_info) - len(chosen))
+
+        if c_h_files:
+            out_lines.append(
+                f"\nSource files ({len(c_h_files)} .c/.h, "
+                f"showing {len(chosen)}"
+                + (f"; {detail} to fit" if detail else "") + "):"
+            )
+            out_lines.extend(chosen)
+            out_lines.extend(notes)
+            if not_shown:
                 out_lines.append(
-                    f"\n({files_skipped_size} file(s) skipped: too large — "
-                    f"call read_freebsd_source explicitly if needed)"
-                )
-            if len(c_h_files) > _DIRMAP_FILE_LIMIT:
-                out_lines.append(
-                    f"\n(+{len(c_h_files) - _DIRMAP_FILE_LIMIT} more "
-                    f"file(s) not shown — refine to a subdirectory)"
+                    f"\n(+{not_shown} more file(s) not shown — refine to a "
+                    f"subdirectory or call read_freebsd_source)"
                 )
 
         result = "\n".join(out_lines)
         if len(result) > _DIRMAP_OUTPUT_CAP:
+            # Backstop only (e.g. a huge Makefile SRCS line); the fitting
+            # above keeps normal output under the cap with notes intact.
             result = result[:_DIRMAP_OUTPUT_CAP] + "\n… (truncated)"
         return result
 
@@ -2044,6 +2441,15 @@ def _resolve_include_path(base_file: str, include_path: str,
     if os.path.exists(rel):
         return os.path.relpath(rel, src_root)
 
+    # A kernel file's <...> includes resolve against sys/ only. Searching
+    # the userland dirs below pulled include/stdio.h, lib/... headers into
+    # a kernel file's chain whenever the name also existed there.
+    if os.path.normpath(base_file).startswith("sys" + os.sep):
+        candidate = os.path.join("sys", include_path)
+        if os.path.exists(os.path.join(src_root, candidate)):
+            return candidate
+        return None
+
     # Try as absolute from src root (FreeBSD style: #include <sys/xxx.h>)
     if os.path.exists(os.path.join(src_root, include_path)):
         return include_path
@@ -2065,31 +2471,166 @@ def _extract_includes(content: str) -> List[str]:
     return includes
 
 
-def _extract_struct_defs(content: str, file_path: str) -> List[str]:
-    """Extract struct definitions from C source code."""
-    defs = []
-    # Match: struct name { ... };
-    for m in re.finditer(
-        r'struct\s+(\w+)\s*\{([^}]+)\}',
-        content,
-        re.DOTALL
-    ):
-        name = m.group(1)
-        body = m.group(2).strip()
-        # Extract field names (simplified)
-        fields = []
-        for line in body.split('\n'):
-            line = line.strip()
-            if line and not line.startswith('//') and not line.startswith('/*'):
-                # Skip typedef, enum, nested structs for simplicity
-                if line.startswith('typedef') or line.startswith('enum'):
-                    continue
-                # Try to extract field name (rough heuristic)
-                parts = line.split()
-                if parts:
-                    fields.append(parts[-1].rstrip(';,').rstrip('*'))
-        defs.append(f"struct {name} (from {file_path}):\n  fields: {', '.join(fields[:10])}")
-    return defs
+# How much of one definition resolve_c_definition quotes, and how many
+# definitions it quotes in full before listing the rest by location only.
+# The char cap matches read_freebsd_source's window, and the snippet tells
+# the writer which start_line to pass to read the remainder.
+_RESOLVE_BODY_CHAR_CAP = 4000
+_RESOLVE_MAX_BODIES = 2
+# Entries listed for a function/macro lookup before a "+N more" marker.
+_RESOLVE_MAX_ENTRIES = 15
+
+
+def _c_matching_brace(content: str, open_idx: int) -> Optional[int]:
+    """Index of the `}` that closes the `{` at `open_idx`, or None.
+
+    Skips braces inside comments and string/char literals, so a nested
+    union or a `/* { */` comment cannot end a struct body early -- the
+    old `[^}]+` body regex stopped at the first nested `}`.
+    """
+    depth = 0
+    i, n = open_idx, len(content)
+    while i < n:
+        c = content[i]
+        if c == "/" and content.startswith("/*", i):
+            j = content.find("*/", i + 2)
+            if j < 0:
+                return None
+            i = j + 2
+            continue
+        if c == "/" and content.startswith("//", i):
+            j = content.find("\n", i)
+            if j < 0:
+                return None
+            i = j + 1
+            continue
+        if c in "\"'":
+            j = i + 1
+            while j < n and content[j] != c and content[j] != "\n":
+                j += 2 if content[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _definition_path_rank(path: str) -> int:
+    """Sort key preferring the canonical definition of a symbol.
+
+    sys/sys/ headers first, then ordinary kernel code, then compat shims,
+    vendor code and tests, which are where homonyms live (linuxkpi's
+    `struct device`, dummynet's test `mbuf`).
+    """
+    if path.startswith("sys/sys/"):
+        return 0
+    parts = path.split("/")
+    if any(p in ("compat", "contrib", "test", "tests", "testsuite",
+                 "regress") for p in parts):
+        return 2
+    return 1
+
+
+def _source_snippet(content: str, start: int, end: int,
+                    file_path: str) -> str:
+    """Quote content[start:end] as whole source lines under `path:line`.
+
+    Real lines, not a field summary, so the writer can copy them verbatim.
+    Bodies over _RESOLVE_BODY_CHAR_CAP are cut at a line boundary and the
+    marker names the read_freebsd_source call that returns the rest.
+    """
+    line_start = content.rfind("\n", 0, start) + 1
+    line_end = content.find("\n", end)
+    if line_end < 0:
+        line_end = len(content)
+    text = content[line_start:line_end]
+    first = content.count("\n", 0, line_start) + 1
+    last = first + text.count("\n")
+    if len(text) > _RESOLVE_BODY_CHAR_CAP:
+        cut = text.rfind("\n", 0, _RESOLVE_BODY_CHAR_CAP)
+        if cut <= 0:
+            cut = _RESOLVE_BODY_CHAR_CAP
+        shown = text[:cut]
+        next_line = first + shown.count("\n") + 1
+        text = (shown + f"\n... (truncated at line {next_line - 1}; the "
+                f"definition ends at line {last}. Continue with "
+                f"read_freebsd_source(path='{file_path}', "
+                f"start_line={next_line}))")
+    return f"{file_path}:{first}:\n{text}"
+
+
+def _extract_struct_defs(content: str, file_path: str,
+                         struct_name: str) -> List[Tuple[int, str]]:
+    """Find every `struct NAME { ... }` definition of exactly `struct_name`.
+
+    Returns `(line_number, snippet)` pairs. The previous version returned
+    every struct whose *summary string* contained the name -- the summary
+    included the file path, so `struct proc` matched `proc_ldt`, every
+    struct in amd64/include/proc.h and the linux `*_sigprocmask_args`,
+    15 entries and not one of them `struct proc` -- and it read fields
+    as "last word of each line" from a body cut at the first nested `}`
+    (`struct vm_page` came back with fields `{, */, {, */`).
+    """
+    out = []
+    pat = re.compile(rf"\bstruct\s+{re.escape(struct_name)}\s*\{{")
+    for m in pat.finditer(content):
+        close = _c_matching_brace(content, m.end() - 1)
+        if close is None:
+            continue
+        # Include trailing declarators (`} foo_t;`) up to the semicolon.
+        tail = re.match(r"[^;{}]*;", content[close:close + 200])
+        end = close + (tail.end() if tail else 1)
+        out.append((content.count("\n", 0, m.start()) + 1,
+                    _source_snippet(content, m.start(), end, file_path)))
+    return out
+
+
+def _extract_typedef_defs(content: str, file_path: str,
+                          name: str) -> List[Tuple[int, str]]:
+    """Find `typedef ... NAME;` definitions of exactly `name`.
+
+    Covers plain aliases (`typedef __vm_offset_t vm_offset_t;`), function
+    types (`typedef int vop_bypass_t(struct vop_generic_args *);`),
+    function pointers (`typedef void (*foo_t)(int);`) and
+    `typedef struct [tag] { ... } NAME;`. NAME must be the declared name:
+    `typedef vm_offset_t other_t;` does not count. Returns
+    `(line_number, snippet)` pairs.
+    """
+    if "typedef" not in content or name not in content:
+        return []
+    n = re.escape(name)
+    out = []
+    # The prefix excludes parens and braces, so the declared name is the
+    # first `NAME` reachable without entering a parameter list.
+    simple = re.compile(
+        rf"^[ \t]*typedef\b[^;{{}}()]*?"
+        rf"(?:\b{n}|\(\s*\*\s*{n}\s*\))\s*"
+        rf"(?:\[[^\];{{}}]*\]\s*)*"
+        rf"(?:\([^;{{}}]*\)\s*)?"
+        rf"(?:__\w+(?:\s*\([^;{{}}()]*\))?\s*)*;",
+        re.MULTILINE,
+    )
+    for m in simple.finditer(content):
+        out.append((content.count("\n", 0, m.start()) + 1,
+                    _source_snippet(content, m.start(), m.end(), file_path)))
+    aggregate = re.compile(
+        r"^[ \t]*typedef\s+(?:struct|union|enum)\b[^;{}()]*\{", re.MULTILINE)
+    declarator = re.compile(rf"[^;{{}}()]*?\b{n}\b[^;{{}}()]*;")
+    for m in aggregate.finditer(content):
+        close = _c_matching_brace(content, m.end() - 1)
+        if close is None:
+            continue
+        d = declarator.match(content, close + 1)
+        if d:
+            out.append((content.count("\n", 0, m.start()) + 1,
+                        _source_snippet(content, m.start(), d.end(),
+                                        file_path)))
+    return sorted(out)
 
 
 _C_KEYWORD_STOPWORDS = frozenset({
@@ -2307,12 +2848,20 @@ class ResolveCDefinition(Tool):
         symbol = symbol.strip()
         if symbol.startswith("struct "):
             struct_name = symbol[7:].strip()
+            # "struct proc *" / "struct proc {" -> "proc"
+            m_name = re.match(r"[A-Za-z_]\w*", struct_name)
+            if m_name:
+                struct_name = m_name.group(0)
             search_type = "struct"
-        elif symbol.startswith("typedef ") or symbol.startswith("typedef"):
-            # Extract the actual type name from typedef
-            match = re.search(r'typedef\s+\w+\s+(\w+)', symbol)
-            if match:
-                symbol = match.group(1)
+        elif re.match(r"typedef\b", symbol):
+            # "typedef vm_offset_t" or "typedef __vm_offset_t vm_offset_t":
+            # the alias being asked about is the last identifier. The old
+            # `typedef\s+\w+\s+(\w+)` needed two words after the keyword,
+            # so the one-word form searched for the literal string
+            # "typedef vm_offset_t" and never found a definition.
+            idents = re.findall(r"[A-Za-z_]\w*", symbol[len("typedef"):])
+            if idents:
+                symbol = idents[-1]
             search_type = "typedef"
         else:
             search_type = "general"
@@ -2370,7 +2919,18 @@ class ResolveCDefinition(Tool):
                     try:
                         content = Path(os.path.join(root, fname)).read_text(errors="ignore")
                         if search_type == "struct":
-                            if f'struct {struct_name}' in content or f'struct {struct_name} ' in content:
+                            # Definition shape only: a mention-level
+                            # substring test opened ~2000 files for
+                            # `struct proc` (every `struct proc *p`).
+                            if (f'struct {struct_name}' in content
+                                    and re.search(
+                                        rf'\bstruct\s+{re.escape(struct_name)}\s*\{{',
+                                        content)):
+                                files_to_search.add(fpath)
+                        elif search_type == "typedef":
+                            if (symbol in content and 'typedef' in content
+                                    and re.search(rf'\b{re.escape(symbol)}\b',
+                                                  content)):
                                 files_to_search.add(fpath)
                         elif search_type == "general":
                             # Search for function, macro, or typedef
@@ -2386,8 +2946,14 @@ class ResolveCDefinition(Tool):
                     except Exception:
                         continue
 
-        # 3. Extract definitions from found files
-        found_defs = []
+        # 3. Extract definitions from found files.
+        # Each hit is (kind, path_rank, path, line, text): definitions
+        # (kind 0) before bodyless declarations (kind 1), canonical paths
+        # before compat/contrib/test homonyms. Names are compared exactly;
+        # the old substring test (`symbol in fs`) answered `malloc` with
+        # malloc_message, contigmalloc, dtmalloc_* and cut the list at 15
+        # without saying so.
+        hits = []
         for fpath in sorted(files_to_search):
             if _out_of_time():
                 truncated = True
@@ -2395,45 +2961,67 @@ class ResolveCDefinition(Tool):
             try:
                 full_path = os.path.join(SRC_ROOT, fpath)
                 content = Path(full_path).read_text(errors="ignore")
+                rank = _definition_path_rank(fpath)
 
                 if search_type == "struct":
-                    struct_defs = _extract_struct_defs(content, fpath)
-                    for sd in struct_defs:
-                        if struct_name in sd:
-                            found_defs.append(sd)
-                elif search_type == "general":
-                    # Search for the symbol in various forms
-                    if fpath.endswith('.m'):
-                        for km in _extract_kobj_methods(content, fpath):
-                            if km.split(' ', 1)[0] == symbol:
-                                found_defs.append(km)
-                        continue
-                    func_sigs = _extract_func_sigs(content, fpath)
-                    for fs in func_sigs:
-                        if symbol in fs:
-                            found_defs.append(fs)
+                    for line, snip in _extract_struct_defs(
+                            content, fpath, struct_name):
+                        hits.append((0, rank, fpath, line, snip))
+                    continue
+                for line, snip in _extract_typedef_defs(content, fpath, symbol):
+                    hits.append((0, rank, fpath, line, snip))
+                if search_type == "typedef":
+                    continue
+                # Search for the symbol in various forms
+                if fpath.endswith('.m'):
+                    for km in _extract_kobj_methods(content, fpath):
+                        if km.split(' ', 1)[0] == symbol:
+                            hits.append((0, rank, fpath, 0, km))
+                    continue
+                for fs in _extract_func_sigs(content, fpath):
+                    if fs.split(' ', 1)[0] == symbol:
+                        kind = 1 if fs.endswith(", declaration)") else 0
+                        hits.append((kind, rank, fpath, 0, fs))
 
-                    # Also search for #define macros.
-                    # Match BOTH bare macros (`#define FOO 1`) and
-                    # parameterized macros (`#define FOO(a, b) ...`).
-                    # The previous regex required `\s+` after the symbol
-                    # name, which silently missed every parameterized
-                    # macro in the tree — e.g. VNET_DEFINE(t, n),
-                    # CURVNET_SET(arg), IFLIB_CTX(...). The tool then
-                    # returned "No exact definition found" for symbols
-                    # that are real, well-defined macros, and the
-                    # reviewer would flag them as hallucinated. Capture
-                    # everything after the symbol so the rest of the line
-                    # (parameter list + body) is preserved verbatim.
-                    for m in re.finditer(
-                        rf'#define\s+{re.escape(symbol)}([(\s].*)',
-                        content
-                    ):
-                        macro_tail = m.group(1).strip()[:200]
-                        found_defs.append(f"#define {symbol}{macro_tail if macro_tail.startswith('(') else ' ' + macro_tail} (from {fpath})")
+                # Also search for #define macros.
+                # Match BOTH bare macros (`#define FOO 1`) and
+                # parameterized macros (`#define FOO(a, b) ...`).
+                # The previous regex required `\s+` after the symbol
+                # name, which silently missed every parameterized
+                # macro in the tree — e.g. VNET_DEFINE(t, n),
+                # CURVNET_SET(arg), IFLIB_CTX(...). The tool then
+                # returned "No exact definition found" for symbols
+                # that are real, well-defined macros, and the
+                # reviewer would flag them as hallucinated. Capture
+                # everything after the symbol so the rest of the line
+                # (parameter list + body) is preserved verbatim.
+                for m in re.finditer(
+                    rf'#define\s+{re.escape(symbol)}([(\s].*)',
+                    content
+                ):
+                    macro_tail = m.group(1).strip()[:200]
+                    hits.append((0, rank, fpath, 0, f"#define {symbol}{macro_tail if macro_tail.startswith('(') else ' ' + macro_tail} (from {fpath})"))
 
             except Exception:
                 continue
+
+        hits.sort(key=lambda h: h[:4])
+        found_defs = []
+        if search_type in ("struct", "typedef"):
+            # Quote the best-ranked bodies in full; list the rest by
+            # location so homonyms stay visible without flooding context.
+            for h in hits[:_RESOLVE_MAX_BODIES]:
+                found_defs.append(h[4] + "\n")
+            if len(hits) > _RESOLVE_MAX_BODIES:
+                found_defs.append("Other definitions with the same name:")
+                for h in hits[_RESOLVE_MAX_BODIES:_RESOLVE_MAX_ENTRIES]:
+                    found_defs.append(f"  - {h[2]}:{h[3]}")
+        else:
+            found_defs = [h[4] for h in hits[:_RESOLVE_MAX_ENTRIES]]
+        if len(hits) > _RESOLVE_MAX_ENTRIES:
+            found_defs.append(
+                f"(+{len(hits) - _RESOLVE_MAX_ENTRIES} more not shown -- "
+                f"pass start_file to narrow the search)")
 
         if not found_defs:
             # Try a broader search - just grep for the symbol
@@ -2460,7 +3048,9 @@ class ResolveCDefinition(Tool):
                     try:
                         content = Path(os.path.join(root, fname)).read_text(errors="ignore")
                         if search_type == "struct":
-                            if f'struct {struct_name}' in content:
+                            if re.search(
+                                    rf'\bstruct\s+{re.escape(struct_name)}\b',
+                                    content):
                                 broader_results.append(fpath)
                         else:
                             if re.search(rf'\b{re.escape(symbol)}\b', content):
@@ -2505,12 +3095,12 @@ class ResolveCDefinition(Tool):
             return (
                 f"=== Definition for '{symbol}' (PARTIAL: {_RESOLVE_WALK_BUDGET_SEC:.0f}s "
                 f"budget reached, tree not fully scanned) ===\n"
-                + "\n".join(found_defs[:15]),
+                + "\n".join(found_defs),
                 True,
             )
 
         return (f"=== Definition for '{symbol}' ===\n"
-                + "\n".join(found_defs[:15]), False)
+                + "\n".join(found_defs), False)
 
 
 def gather_source_context(chapter: dict) -> str:
@@ -2529,8 +3119,12 @@ def gather_source_context(chapter: dict) -> str:
         try:
             with open(existing_readme) as f:
                 content = f.read()
-            # Skip our own backup marker
-            if "freebsd-docs.bak" not in content:
+            # Skip our own output. Chapters are written into SRC_ROOT
+            # (sys/vm/README.md, sys/README.md, ...), so without this a
+            # re-run feeds the writer its previous draft -- hallucinations
+            # included -- as "existing documentation". The old test looked
+            # for "freebsd-docs.bak", which no generated file contains.
+            if not _is_daemondocs_generated(content):
                 parts.append(f"## Existing README in target directory ({output_dir}/README.md)\n\n```\n{content[:5000]}\n```\n")
         except Exception:
             pass
@@ -2541,7 +3135,9 @@ def gather_source_context(chapter: dict) -> str:
         try:
             with open(sys_readme) as f:
                 content = f.read()
-            parts.append(f"## sys/README.md (kernel roadmap)\n\n```\n{content[:5000]}\n```\n")
+            # sys/README.md is itself a chapter's output_file.
+            if not _is_daemondocs_generated(content):
+                parts.append(f"## sys/README.md (kernel roadmap)\n\n```\n{content[:5000]}\n```\n")
         except Exception:
             pass
 
@@ -2876,7 +3472,7 @@ def build_chapter_prompt(chapter: dict) -> str:
     elif src_dirs:
         steps.append(
             f"STEP {step_n}: Use explore_tree to survey these directories:\n"
-            + "\n".join(f"        - {d}" for d in src_dirs)
+            + "\n".join(f"  - {d}" for d in src_dirs)
         )
         step_n += 1
     else:
@@ -2887,18 +3483,18 @@ def build_chapter_prompt(chapter: dict) -> str:
         steps.append(
             f"STEP {step_n}: For each directory, call directory_map(path=...) "
             "BEFORE reading files. directory_map returns one structured\n"
-            "        block listing subdirs, Makefile build inputs, and per-file\n"
-            "        struct/function names. Use it to pick which files are\n"
-            "        worth a full read_freebsd_source — this avoids burning\n"
-            "        steps on files that turn out to be irrelevant. Examples:\n"
-            + "\n".join(f"        - directory_map(path='{d}')" for d in src_dirs[:3])
+            "block listing subdirs, Makefile build inputs, and per-file\n"
+            "struct/function names. Use it to pick which files are\n"
+            "worth a full read_freebsd_source — this avoids burning\n"
+            "steps on files that turn out to be irrelevant. Examples:\n"
+            + "\n".join(f"  - directory_map(path='{d}')" for d in src_dirs[:3])
         )
         step_n += 1
 
     if src_files:
         steps.append(
             f"STEP {step_n}: Use read_freebsd_source to examine key files:\n"
-            + "\n".join(f"        - {f}" for f in src_files)
+            + "\n".join(f"  - {f}" for f in src_files)
         )
         step_n += 1
 
@@ -2926,20 +3522,29 @@ def build_chapter_prompt(chapter: dict) -> str:
     wants_diagram = "Flow / Diagram" in sections_for_writer
 
     question_text = "\n".join(f"    - {q}" for q in questions)
-    requirements = [
-        "    - **Quick Summary** — 3-4 paragraphs, no code (beginners)",
-        "    - **Deep Dive** — source code walkthrough, struct analysis (intermediate)",
-        "    - **Advanced Notes** — debugging with DTrace, performance, pitfalls (advanced)",
-        f"    - Addresses these key questions:\n{question_text}",
-    ]
+    # Only the reading levels this chapter actually has. Listing all three
+    # unconditionally told a chapter that opted out of Deep Dive (ch1) to
+    # write one anyway, contradicting its own output template.
+    reading_levels = {
+        "Quick Summary": "    - **Quick Summary** — 3-4 paragraphs, no code (beginners)",
+        "Deep Dive": "    - **Deep Dive** — source code walkthrough, struct analysis (intermediate)",
+        "Advanced Notes": "    - **Advanced Notes** — debugging with DTrace, performance, pitfalls (advanced)",
+    }
+    requirements = [reading_levels[name] for name in sections_for_writer
+                    if name in reading_levels]
+    n_levels = len(requirements)
+    requirements.append(f"    - Addresses these key questions:\n{question_text}")
     if wants_diagram:
         requirements.append(f"    - Includes a Mermaid {diagram} diagram (see below)")
     requirements.extend([
         "    - References specific source files with line-level details",
         "    - Connects theory (from books) to implementation (from source)",
     ])
+    level_words = {3: "three reading levels", 2: "two reading levels",
+                   1: "one reading level"}
     steps.append(
-        f"STEP {step_n}: Write a README.md with three reading levels:\n"
+        (f"STEP {step_n}: Write a README.md with {level_words[n_levels]}:\n"
+         if n_levels else f"STEP {step_n}: Write a README.md that:\n")
         + "\n".join(requirements)
     )
 
@@ -3003,34 +3608,28 @@ def build_chapter_prompt(chapter: dict) -> str:
     # chapter may opt out of irrelevant sections via `sections:` in
     # chapters.yaml — see _chapter_sections().
     #
-    # Indentation gymnastics: the f-string below sits inside a
-    # textwrap.dedent block whose common leading whitespace is 8 spaces.
-    # The placeholder `{template_body}` is itself preceded by 8 spaces of
-    # f-string scaffolding, which become the first line's indent. Every
-    # *other* body line therefore needs 8 leading spaces of its own to
-    # land at the same column after dedent. Pre-indenting only the lines
-    # *after* the first achieves that.
+    # Indentation gymnastics (retired): all three prompt builders used to
+    # call textwrap.dedent on an f-string, i.e. AFTER interpolation. Any
+    # interpolated line at column 0 (step lists, the catalog, the draft)
+    # set the common indent to zero, dedent did nothing, and every heading
+    # reached the model indented 8+ spaces. The template is now a plain
+    # string, dedented first and filled with str.format() afterwards
+    # (`{{`/`}}` escapes are the same as in an f-string). So interpolated
+    # values must carry their FINAL indentation on every line -- no
+    # pre-indenting to survive a later dedent.
     sections = sections_for_writer
     template_blocks = []
     for name in sections:
         body = _SECTION_CATALOG[name]["template_body"].format(diagram=diagram)
         template_blocks.append(f"## {name}\n{body}")
-    raw_body = "\n\n".join(template_blocks)
-    first, sep, rest = raw_body.partition("\n")
-    template_body = first + (sep + textwrap.indent(rest, "        ") if sep else "")
+    template_body = "\n\n".join(template_blocks)
 
     # Optional per-chapter scope guard (chapters.yaml `scope_guard:`).
-    # Same indentation rule as template_body — first line is already at the
-    # f-string scaffolding column; pre-indent every subsequent line.
     if scope_guard:
-        sg_first, sg_sep, sg_rest = scope_guard.partition("\n")
-        sg_body = sg_first + (
-            sg_sep + textwrap.indent(sg_rest, "        ") if sg_sep else ""
-        )
         scope_guard_block = (
-            "\n        ## Scope Guard\n"
-            "        (HARD RULE — do not violate, even if a referenced file tempts you to.)\n"
-            f"        {sg_body}\n"
+            "\n## Scope Guard\n"
+            "(HARD RULE — do not violate, even if a referenced file tempts you to.)\n"
+            f"{scope_guard}\n"
         )
     else:
         scope_guard_block = ""
@@ -3038,31 +3637,22 @@ def build_chapter_prompt(chapter: dict) -> str:
     # Per-chapter symbol catalog — pre-extract real struct/function
     # names from the chapter's source files so the writer can reach
     # for them instead of guessing names that "feel right" from
-    # neighbouring-OS training data. Same indentation rule as the
-    # other interpolated blocks: first line lands at the f-string
-    # scaffolding column, every subsequent line needs pre-indent.
+    # neighbouring-OS training data.
     catalog_raw = _build_symbol_catalog(chapter)
-    if catalog_raw:
-        cat_first, cat_sep, cat_rest = catalog_raw.partition("\n")
-        cat_body = cat_first + (
-            cat_sep + textwrap.indent(cat_rest, "        ") if cat_sep else ""
-        )
-        catalog_block = f"\n        {cat_body}\n"
-    else:
-        catalog_block = ""
+    catalog_block = f"\n{catalog_raw}\n" if catalog_raw else ""
 
-    return textwrap.dedent(f"""\
+    return textwrap.dedent("""\
         You are writing a chapter for "FreeBSD Internals" — a
         guide that helps anyone interested in operating systems understand
         how they work by studying real FreeBSD source code.
 
-        ## Chapter: {chapter['title']}
+        ## Chapter: {title}
 
         ## Focus
         {focus}
         {scope_guard_block}{catalog_block}
         ## Instructions
-        {chr(10).join(f"{s}" for s in steps)}
+        {steps}
 
         ## Mandatory Output Template
 
@@ -3072,7 +3662,7 @@ def build_chapter_prompt(chapter: dict) -> str:
 
         ---BEGIN TEMPLATE---
 
-        # {chapter['title']}
+        # {title}
 
         {template_body}
 
@@ -3099,10 +3689,14 @@ def build_chapter_prompt(chapter: dict) -> str:
         revisions can only patch, not rewrite.
         - For ANY struct definition, field name, or function signature
           you put in a code block: first call
-          `read_freebsd_source(path="sys/sys/foo.h")` (or
-          `resolve_c_definition(symbol="struct foo")`), then COPY the
+          `resolve_c_definition(symbol="struct foo")` (it quotes the
+          definition with its `path:line`) or
+          `read_freebsd_source(path="sys/sys/foo.h")`, then COPY the
           relevant lines verbatim into the code block. Do not retype
-          from memory.
+          from memory. read_freebsd_source returns about 4000 chars at a
+          time; when the output ends in a truncation marker, call it
+          again with the `start_line=N` it names (or the line
+          resolve_c_definition reported) to read further.
         - For SDT probes, `MALLOC_DEFINE`/`MALLOC_DECLARE` tags, sysctl
           names, and macro names: same rule — verify by reading the
           source before claiming the name exists. If `read_freebsd_source`
@@ -3141,7 +3735,7 @@ def build_chapter_prompt(chapter: dict) -> str:
           you AFTER you return.
         - Do NOT return a status string like "README.md successfully written".
           That is not the chapter — that is a summary. Return the actual
-          Markdown body, headers and all, starting with `# {chapter['title']}`.
+          Markdown body, headers and all, starting with `# {title}`.
         - If your code execution hits a `Forbidden function evaluation` error
           for `open` or similar, that is a signal to stop trying to write
           files and call `final_answer(content)` directly with the content
@@ -3155,7 +3749,8 @@ def build_chapter_prompt(chapter: dict) -> str:
         use the provided tools: `directory_map(path=...)` for a
         structured summary of one directory (subdirs, file purposes,
         struct/function names), `read_freebsd_source(path=...)` to read
-        a whole file, `search_books(query=...)` for theory, and
+        a file (`start_line=N` continues past a truncation marker),
+        `search_books(query=...)` for theory, and
         `resolve_c_definition(symbol=...)` for struct/function lookups.
         If you need to filter the text of a file you've already read,
         do it in Python (e.g., `[l for l in text.splitlines() if "SUBDIR" in l]`),
@@ -3189,7 +3784,15 @@ def build_chapter_prompt(chapter: dict) -> str:
         Apply it where a junior reader would reasonably ask "but why is
         it built that way?" — typically once per major mechanism, not
         once per struct.
-    """).lstrip()
+    """).format(
+        title=chapter['title'],
+        focus=focus,
+        scope_guard_block=scope_guard_block,
+        catalog_block=catalog_block,
+        steps="\n".join(steps),
+        template_body=template_body,
+        _FORBIDDEN_MARKETING_WORDS=_FORBIDDEN_MARKETING_WORDS,
+    ).lstrip()
 
 
 def build_review_prompt(chapter: dict, draft: str) -> str:
@@ -3208,17 +3811,13 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
     # per scope_guard, then the reviewer's source_coverage criterion
     # graded them as missing.
     if scope_guard:
-        sg_first, sg_sep, sg_rest = scope_guard.partition("\n")
-        sg_body = sg_first + (
-            sg_sep + textwrap.indent(sg_rest, "        ") if sg_sep else ""
-        )
         scope_guard_block = (
             "## Scope Guard (the writer was told to honor this — so should you)\n\n"
             "The chapter author was given the following hard scope rule. Do\n"
             "NOT flag the draft as incomplete or under-covered for omitting\n"
             "content this rule forbids. Apply Source Coverage and Completeness\n"
             "ONLY to material that falls *inside* the scope.\n\n"
-            f"{sg_body}\n\n"
+            f"{scope_guard}\n\n"
         )
     else:
         scope_guard_block = ""
@@ -3461,7 +4060,7 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
     sections = _chapter_sections(chapter)
     section_count = len(sections) + 1  # +1 for the H1 title line
     structure_lines = [
-        f"           - `## {name}` — {_SECTION_CATALOG[name]['rubric_body']}"
+        f"   - `## {name}` — {_SECTION_CATALOG[name]['rubric_body']}"
         for name in sections
     ]
     structure_checklist = "\n".join(structure_lines)
@@ -3472,17 +4071,17 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
     wants_diagram = "Flow / Diagram" in sections
     if wants_diagram:
         mermaid_criterion = (
-            f"        4. **Mermaid Diagram** — Is there a valid Mermaid {diagram} diagram?\n"
-            f"           Check syntax: correct keywords, no missing brackets, proper arrows.\n"
-            f"           Does it actually illustrate the subsystem (not a generic placeholder)?\n"
+            f"4. **Mermaid Diagram** — Is there a valid Mermaid {diagram} diagram?\n"
+            f"   Check syntax: correct keywords, no missing brackets, proper arrows.\n"
+            f"   Does it actually illustrate the subsystem (not a generic placeholder)?\n"
         )
-        mermaid_json_line = '            "mermaid_diagram": "PASS/FAIL: reason",\n'
+        mermaid_json_line = '    "mermaid_diagram": "PASS/FAIL: reason",\n'
     else:
         mermaid_criterion = (
-            "        4. **Mermaid Diagram** — N/A for this chapter (no Flow / Diagram\n"
-            "           section). Always grade `mermaid_diagram` as `PASS: not required`.\n"
+            "4. **Mermaid Diagram** — N/A for this chapter (no Flow / Diagram\n"
+            "   section). Always grade `mermaid_diagram` as `PASS: not required`.\n"
         )
-        mermaid_json_line = '            "mermaid_diagram": "PASS: not required",\n'
+        mermaid_json_line = '    "mermaid_diagram": "PASS: not required",\n'
 
     # Step 3 of the glossary roadmap, gated behind DAEMONDOCS_RATIONALE_ENUM
     # (default OFF — see the flag's comment for why). Both halves are keyed
@@ -3490,46 +4089,47 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
     # enumeration without widening the criterion, or widening the criterion
     # with nowhere to record the findings, would both measure the wrong
     # thing. Same pre-built-string shape as the mermaid pair above, and for
-    # the same reason: `dedent` runs BEFORE interpolation, so these strings
-    # carry their own indentation and must not be re-indented here.
+    # the same reason: the template is dedented BEFORE these are
+    # interpolated (str.format after textwrap.dedent), so every line here
+    # carries its FINAL indentation and must not be re-indented.
     if RATIONALE_ENUM:
         rationale_criterion = (
             " This applies equally to FLAGS and MODES,\n"
-            "           not just data structures: when a draft names one of a pair of\n"
-            "           mutually exclusive choices (`BIO_UNMAPPED` vs mapped I/O,\n"
-            "           `M_NOWAIT` vs `M_WAITOK`, `LK_EXCLUSIVE` vs `LK_SHARED`), the\n"
-            "           reader needs to know why a caller would pick one over the\n"
-            "           other, not merely that the flag exists."
+            "   not just data structures: when a draft names one of a pair of\n"
+            "   mutually exclusive choices (`BIO_UNMAPPED` vs mapped I/O,\n"
+            "   `M_NOWAIT` vs `M_WAITOK`, `LK_EXCLUSIVE` vs `LK_SHARED`), the\n"
+            "   reader needs to know why a caller would pick one over the\n"
+            "   other, not merely that the flag exists."
         )
         rationale_json_line = (
-            '          "rationale_missing": [\n'
-            '            "Mechanism or flag named in the draft with no rationale given"\n'
-            '          ],\n'
+            '  "rationale_missing": [\n'
+            '    "Mechanism or flag named in the draft with no rationale given"\n'
+            '  ],\n'
         )
         rationale_rule = (
-            "          - `rationale_missing` MUST list EVERY mechanism, flag or mode the\n"
-            "            draft names without explaining why it exists — one entry each,\n"
-            "            naming the mechanism. Enumerate the whole draft BEFORE grading\n"
-            "            criterion 8; do not stop at three. The list is empty if and only\n"
-            "            if `rationale` starts with \"PASS\". If the list is non-empty,\n"
-            "            `rationale` MUST start with \"FAIL\".\n"
+            "  - `rationale_missing` MUST list EVERY mechanism, flag or mode the\n"
+            "    draft names without explaining why it exists — one entry each,\n"
+            "    naming the mechanism. Enumerate the whole draft BEFORE grading\n"
+            "    criterion 8; do not stop at three. The list is empty if and only\n"
+            "    if `rationale` starts with \"PASS\". If the list is non-empty,\n"
+            "    `rationale` MUST start with \"FAIL\".\n"
         )
     else:
         rationale_criterion = ""
         rationale_json_line = ""
         rationale_rule = ""
 
-    return textwrap.dedent(f"""\
+    return textwrap.dedent("""\
         You are reviewing a draft chapter for "FreeBSD Internals."
         Your job is to find problems — be strict but fair.
 
-        ## Chapter: {chapter['title']}
+        ## Chapter: {title}
 
         ## Key Questions That Must Be Answered
         {question_text}
 
         ## Expected Source Files Referenced
-        {chr(10).join(f"- {f}" for f in src_files)}
+        {src_file_list}
 
         {verified_block}
         {symbol_block}
@@ -3583,7 +4183,7 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
         3. **Source Coverage** — Are the expected source files examined and
            discussed? Not just listed — actually explained with code snippets.
 
-{mermaid_criterion}
+        {mermaid_criterion}
         5. **Accessibility** — Is the tone educational? Does it explain
            WHY things work, not just WHAT they do? Are there analogies or
            connections to OS theory?
@@ -3596,7 +4196,7 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
 
         6. **Structure** — Does the draft have ALL {section_count} required
            sections with substantive content? Check for each:
-{structure_checklist}
+        {structure_checklist}
            FAIL if ANY section is missing, empty, or a single sentence.
            Sections OUTSIDE this list are not required (and not forbidden) —
            do not flag missing sections that are not on this list.
@@ -3638,12 +4238,12 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
             "completeness": "PASS/FAIL: reason",
             "accuracy": "PASS/FAIL: reason",
             "source_coverage": "PASS/FAIL: reason",
-{mermaid_json_line}            "accessibility": "PASS/FAIL: reason",
+        {mermaid_json_line}    "accessibility": "PASS/FAIL: reason",
             "structure": "PASS/FAIL: reason",
             "no_marketing": "PASS/FAIL: reason (quote any offending sentences)",
             "rationale": "PASS/FAIL: reason (quote the paragraph if FAIL)"
           }},
-{rationale_json_line}          "issues": [
+        {rationale_json_line}  "issues": [
             "Specific issue 1 with actionable fix",
             "Specific issue 2 with actionable fix"
           ],
@@ -3660,7 +4260,7 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
             list nice-to-have refinements in `issues`, but they are
             informational only and will not trigger another revision —
             so reserve them for genuinely worthwhile polish, not nitpicks.
-{rationale_rule}          - Never mark a criterion PASS while describing a hallucination,
+        {rationale_rule}  - Never mark a criterion PASS while describing a hallucination,
             wrong fact, or missing required content — that is what FAIL
             is for. Honest FAIL grades are far more useful than padded
             PASS grades.
@@ -3687,17 +4287,37 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
         real, or (b) you can point to something INSIDE the draft that
         contradicts another part of the draft. The writer should be
         able to action every issue without guessing.
-    """).lstrip()
+    """).format(
+        title=chapter['title'],
+        question_text=question_text,
+        src_file_list="\n".join(f"- {f}" for f in src_files),
+        verified_block=verified_block,
+        symbol_block=symbol_block,
+        macro_block=macro_block,
+        jargon_block=jargon_block,
+        scope_guard_block=scope_guard_block,
+        mermaid_criterion=mermaid_criterion,
+        section_count=section_count,
+        structure_checklist=structure_checklist,
+        _FORBIDDEN_MARKETING_WORDS=_FORBIDDEN_MARKETING_WORDS,
+        rationale_criterion=rationale_criterion,
+        draft=draft,
+        mermaid_json_line=mermaid_json_line,
+        rationale_json_line=rationale_json_line,
+        rationale_rule=rationale_rule,
+    ).lstrip()
 
 
 def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
     """Build the revision prompt for the writer agent to fix issues."""
-    return textwrap.dedent(f"""\
+    # Dedent first, then fill: see "Indentation gymnastics" in
+    # build_chapter_prompt for why an f-string inside dedent is a no-op.
+    return textwrap.dedent("""\
         You are revising an existing chapter for "FreeBSD Internals."
         A reviewer found specific issues — fix ONLY those, leave the
         rest of the draft untouched.
 
-        ## Chapter: {chapter['title']}
+        ## Chapter: {title}
 
         ## Review Feedback
 
@@ -3744,7 +4364,7 @@ def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
         IMPORTANT: emit the FULL chapter text — every section, including
         the parts you didn't change. Truncating the chapter is worse than
         leaving the original issues in.
-    """).lstrip()
+    """).format(title=chapter['title'], review=review, draft=draft).lstrip()
 
 
 # ---------------------------------------------------------------------------
@@ -3899,27 +4519,55 @@ def _format_stats_banner(stats: dict) -> str:
     return "\n".join(lines)
 
 
-def _agent_step_count(agent) -> Optional[int]:
-    """Best-effort: return the number of steps the agent took on its last run.
+def _hit_max_steps(agent) -> bool:
+    """True when the agent's last run was cut off by its step cap.
 
-    smolagents has reshuffled this attribute across versions. We try the
-    known names in order and fall back to None silently — this is only used
-    for diagnostic logging, never for control flow.
+    smolagents 1.26 marks exhaustion unambiguously: `_handle_max_steps_reached`
+    appends one extra ActionStep whose `error` is an `AgentMaxStepsError`
+    and whose output comes from the forced `provide_final_answer` call.
+
+    This replaced `len(memory.steps) >= max_steps`, which was off by one:
+    `memory.steps` also holds the TaskStep `run()` appends first, so a clean
+    4-step review counted as 5 and logged "hit max_steps=5" with a step to
+    spare. A step count also cannot tell exhaustion apart from an agent
+    that answered on its last allowed step; the error marker can. Matched by
+    class name so this needs no import from smolagents internals.
     """
-    # Newer smolagents: memory.steps is a list of step records
-    mem = getattr(agent, "memory", None)
-    steps = getattr(mem, "steps", None) if mem is not None else None
-    if isinstance(steps, list):
-        return len(steps)
-    # Older smolagents: a flat step_count counter
-    sc = getattr(agent, "step_count", None)
-    if isinstance(sc, int):
-        return sc
-    # Older still: logs/step_log
-    sl = getattr(agent, "step_log", None) or getattr(agent, "logs", None)
-    if isinstance(sl, list):
-        return len(sl)
-    return None
+    steps = getattr(getattr(agent, "memory", None), "steps", None)
+    if not isinstance(steps, list) or not steps:
+        return False
+    err = getattr(steps[-1], "error", None)
+    return err is not None and type(err).__name__ == "AgentMaxStepsError"
+
+
+def _reset_executor_state(agent) -> None:
+    """Drop the Python variables a previous `agent.run()` left behind.
+
+    `run(reset=True)` resets only `agent.memory` and the monitor. The
+    LocalPythonExecutor's `state` dict (every variable the model assigned)
+    and `custom_tools` (every function it def'd) survive from one run to the
+    next. One writer instance serves draft, revision and fact-fix, and every
+    prompt tells the model to build the chapter in `content` — so when a
+    later stage's assignment to `content` fails and the model then calls
+    `final_answer(content)`, it returns the PREVIOUS stage's chapter, and
+    that passes every stub check.
+
+    Cleared in place (not rebound) back to what LocalPythonExecutor.__init__
+    creates: `{"__name__": "__main__"}`. Nothing else needs preserving —
+    tools live in `static_tools`, which `run()` re-sends via `send_tools()`
+    on every call, along with `agent.state` via `send_variables()`; and
+    `evaluate_python_code` re-creates `_print_outputs` / `_operations_count`
+    on every execution. Executors without a dict `state` (remote ones) are
+    left alone.
+    """
+    executor = getattr(agent, "python_executor", None)
+    state = getattr(executor, "state", None)
+    if isinstance(state, dict):
+        state.clear()
+        state["__name__"] = "__main__"
+    custom = getattr(executor, "custom_tools", None)
+    if isinstance(custom, dict):
+        custom.clear()
 
 
 def _looks_like_stub(text: str) -> bool:
@@ -3975,6 +4623,31 @@ def _finish_reason(step) -> Optional[str]:
         return None
 
 
+def _step_hit_token_cap(step, cap: Optional[int]) -> bool:
+    """True when one memory step was cut off by the generation cap.
+
+    Two signals, because neither covers every step:
+      - `finish_reason == "length"`: only readable on NON-streamed calls,
+        where smolagents keeps the SDK response in `ChatMessage.raw`. Both
+        agents stream (`stream_outputs=True`), and `agglomerate_stream_deltas`
+        builds the step's message with `raw=None` and never records the
+        finish reason — so for ordinary steps this is always None. It still
+        catches the non-streamed `provide_final_answer` call smolagents
+        makes after max_steps.
+      - `token_usage.output_tokens >= cap`: streamed steps DO carry usage
+        (`stream_options={"include_usage": True}`), so a step that produced
+        the full cap was truncated. Only consulted when this agent's model
+        actually sends a cap and the count is nonzero.
+    """
+    if _finish_reason(step) == "length":
+        return True
+    if not cap:
+        return False
+    usage = getattr(step, "token_usage", None)
+    out = getattr(usage, "output_tokens", None)
+    return isinstance(out, int) and out > 0 and out >= cap
+
+
 def _warn_on_token_truncation(agent, label: str) -> None:
     """Warn when a step was cut off by WRITER_MAX_TOKENS.
 
@@ -3986,17 +4659,25 @@ def _warn_on_token_truncation(agent, label: str) -> None:
     regression, which is the worst kind. Say so instead.
 
     Best-effort by design: `finish_reason` plumbing varies by backend, so
-    anything unreadable is skipped rather than guessed at.
+    anything unreadable is skipped rather than guessed at. See
+    `_step_hit_token_cap` for why the token count is the signal that works
+    with streaming. The cap is read from the agent's own model kwargs, so
+    the uncapped reviewer never reports a cap it does not have.
     """
     if WRITER_MAX_TOKENS <= 0:
         return
+    model_kwargs = getattr(getattr(agent, "model", None), "kwargs", None)
+    cap = (model_kwargs.get("max_tokens")
+           if isinstance(model_kwargs, dict) else None)
+    if not isinstance(cap, int):
+        cap = None
     steps = getattr(getattr(agent, "memory", None), "steps", None) or []
-    hits = sum(1 for s in steps if _finish_reason(s) == "length")
+    hits = sum(1 for s in steps if _step_hit_token_cap(s, cap))
     if not hits:
         return
     print(f"  ⚠ {label}: {hits} step(s) hit the {WRITER_MAX_TOKENS}-token "
-          f"generation cap (finish_reason=length) — output was cut mid-"
-          f"stream.")
+          f"generation cap (finish_reason=length or output_tokens at the "
+          f"cap) — output was cut mid-stream.")
     print(f"     If this repeats, the chapter needs more room: raise "
           f"DAEMONDOCS_WRITER_MAX_TOKENS (0 disables the cap).")
 
@@ -4019,6 +4700,9 @@ def _run_agent(agent, label: str, prompt: str,
     are merged in under `label`. Memory is reset on the next `agent.run()`,
     so collection happens here while it's still fresh.
     """
+    # Fresh interpreter variables per stage — see _reset_executor_state for
+    # the stale-`content` failure this prevents.
+    _reset_executor_state(agent)
     # Name the phase for the hang detector. Without this every agent stage
     # runs under the stale label from whatever ran last ("startup" on the
     # initial draft), so a dump misattributes the stall. agent.run() is a
@@ -4028,10 +4712,9 @@ def _run_agent(agent, label: str, prompt: str,
     # multi-minute LLM latency from tripping it.
     with heartbeat(f"agent:{label}"):
         result = agent.run(prompt)
-    cap = getattr(agent, "max_steps", None)
-    used = _agent_step_count(agent)
-    if isinstance(cap, int) and isinstance(used, int) and used >= cap:
-        print(f"  ⚠ {label}: hit max_steps={cap} — output may be truncated")
+    if _hit_max_steps(agent):
+        print(f"  ⚠ {label}: hit max_steps={getattr(agent, 'max_steps', '?')}"
+              f" — output may be truncated")
     _warn_on_token_truncation(agent, label)
     if stats is not None:
         _merge_tool_stats(stats, _collect_tool_stats(agent), label)
@@ -4228,9 +4911,19 @@ def _review_passes(review_json: Optional[dict]) -> bool:
 
     The current gate trusts the **criteria** dict as ground truth:
       - the reviewer returned parseable JSON,
-      - `criteria` is a dict and **every** value is a string that does not
-        start with `"FAIL"` (so a missing/typo'd criterion doesn't sneak
-        through and a real FAIL always blocks).
+      - `criteria` is a dict holding **every** key in `_REVIEW_CRITERIA`,
+        each a non-empty string verdict that is not a FAIL (so a missing or
+        typo'd criterion doesn't sneak through and a real FAIL always
+        blocks). Conditionally-graded criteria are not exempt: the prompt
+        always asks for them, as `"PASS: not required"` when off
+        (`mermaid_diagram`), and that string passes like any PASS;
+      - any EXTRA key the reviewer invented is held to the same rule, so a
+        FAIL under a misspelt name still blocks.
+
+    FAIL detection is case- and whitespace-insensitive and skips leading
+    markdown punctuation (`fail: ...`, `  FAIL`, `**FAIL**`): the old
+    `v.startswith("FAIL")` approved all three. Top-level keys other than
+    `criteria` (`grade`, `issues`, `rationale_missing`) never reach here.
 
     `grade` and `issues` are intentionally NOT consulted here. The reviewer
     prompt now treats `issues` as informational when all criteria pass; if
@@ -4241,12 +4934,20 @@ def _review_passes(review_json: Optional[dict]) -> bool:
     criteria = review_json.get("criteria")
     if not isinstance(criteria, dict) or not criteria:
         return False
-    for v in criteria.values():
-        if not isinstance(v, str):
-            return False
-        if v.startswith("FAIL"):
-            return False
-    return True
+    return _criteria_fail_count(criteria) == 0
+
+
+# A verdict string is a FAIL when it opens with FAIL (FAILED, FAILS),
+# regardless of case, surrounding whitespace, or leading markdown
+# emphasis/bullets.
+_VERDICT_FAIL_RE = re.compile(r"^[\W_]*fail", re.IGNORECASE)
+
+
+def _verdict_fails(v: object) -> bool:
+    """One criterion verdict: True unless it is a non-empty, non-FAIL string."""
+    if not isinstance(v, str) or not v.strip():
+        return True
+    return bool(_VERDICT_FAIL_RE.match(v))
 
 
 def _criteria_fail_count(criteria: object) -> int:
@@ -4254,17 +4955,50 @@ def _criteria_fail_count(criteria: object) -> int:
 
     Originally this was a bare `v.startswith("FAIL")` which crashed on
     null or list values. Treat anything non-string as a failure (safer
-    default for the summary line).
+    default for the summary line). A required criterion that is ABSENT
+    counts as a failure too — iterating only the keys present let
+    `{"accuracy": "PASS"}` score 0 fails. Extra keys count only when they
+    fail. Capped at `_N_CRITERIA` so the `N - fails` display and the
+    `best_fails = N + 1` initializer in `run_chapter` stay valid.
     """
     # Broken-JSON worst case: assume every criterion failed. The count
     # is derived from _REVIEW_CRITERIA so it tracks the rubric.
     if not isinstance(criteria, dict):
         return _N_CRITERIA
-    fails = 0
-    for v in criteria.values():
-        if not isinstance(v, str) or v.startswith("FAIL"):
-            fails += 1
-    return fails
+    fails = sum(1 for k in _REVIEW_CRITERIA if _verdict_fails(criteria.get(k)))
+    fails += sum(1 for k, v in criteria.items()
+                 if k not in _REVIEW_CRITERIA and _verdict_fails(v))
+    return min(fails, _N_CRITERIA)
+
+
+# A fact-fix draft shorter than this fraction of the draft it was asked to
+# correct is treated as a fragment, not a fix. Fact-fix only deletes or
+# rewrites the flagged claims, so a legitimate one loses a few percent; a
+# writer that returns just the corrected section loses most of the chapter
+# while still clearing _looks_like_stub's 600-char / H2 test.
+_FACT_FIX_MIN_KEEP_RATIO = 0.5
+
+
+def _print_fact_issues(facts: dict) -> None:
+    """Log the per-kind fact-check findings (shared by check and re-check)."""
+    if facts['file_paths_not_found']:
+        print(f"         - missing paths: {', '.join(facts['file_paths_not_found'])}")
+    if facts['file_paths_corrected']:
+        for old, right in (x.split(' → ') for x in facts['file_paths_corrected']):
+            print(f"         - path correction: `{old}` → `{right}`")
+    if facts['structs_not_found']:
+        print(f"         - missing structs: {', '.join(facts['structs_not_found'])}")
+    if facts['funcs_not_found']:
+        print(f"         - missing functions: {', '.join(facts['funcs_not_found'])}")
+    if facts.get('func_sigs_mismatch'):
+        print(f"         - signature arity mismatches: "
+              f"{'; '.join(facts['func_sigs_mismatch'])}")
+    if facts.get('kernel_options_not_found'):
+        print(f"         - missing kernel options: "
+              f"{', '.join(facts['kernel_options_not_found'])}")
+    if facts.get('dtrace_probes_not_found'):
+        print(f"         - missing dtrace probes: "
+              f"{', '.join(facts['dtrace_probes_not_found'])}")
 
 
 def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
@@ -4303,9 +5037,10 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
                 the draft. JSON parse failures get one retry before the
                 chapter is marked unapproved.
         Gate:   _review_passes — criteria-driven. Approves when every
-                criterion in `criteria` starts with "PASS" (and the dict
-                is well-formed). `grade` and `issues` are intentionally
-                ignored: real defects must surface as FAIL criteria, and
+                criterion in _REVIEW_CRITERIA is present and none is a
+                FAIL (and the dict is well-formed). `grade` and `issues`
+                are intentionally ignored: real defects must surface as
+                FAIL criteria, and
                 non-FAIL `issues` are informational (otherwise we waste
                 revision rounds chasing stylistic nits and risk the writer
                 regressing earlier fact fixes during the revision pass).
@@ -4318,7 +5053,9 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
                 content (e.g. fill a section the reviewer marked thin, or
                 answer a key question the draft missed). Loop returns to
                 Step 2 with the new draft until approved or max_revisions
-                exhausted.
+                exhausted. The last revision still gets a (grading-only)
+                review, so a non-approved chapter costs max_revisions + 1
+                reviews and the shipped draft is always a reviewed one.
 
     Step 4 — FACT-CHECK (deterministic, no agent)
         Input:  the approved/unapproved draft.
@@ -4336,21 +5073,25 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
                 replaced with verified ones, and any unfixable claims
                 removed. Same writer agent as Step 1 — has full source
                 access via tools, so it can find correct replacements.
+        Check:  the fixed draft is fact-checked again; remaining issues, a
+                crash, or a fragment (< _FACT_FIX_MIN_KEEP_RATIO of the
+                pre-fix length, which keeps the pre-fix draft) all set the
+                UNVERIFIED banner. So does a crash of Step 4 itself.
 
     Step 6 — ATOMIC WRITE
         Input:  the final draft (post fact-fix), with an UNVERIFIED DRAFT
                 banner inserted under the H1 if the reviewer didn't approve
                 or if fact-fix crashed.
-        Logic:  rename existing output to .bak, _atomic_write the new
-                draft, delete .bak on success / restore .bak on failure.
+        Logic:  _atomic_write (tempfile + fsync + os.replace) straight over
+                the existing output; nothing is renamed aside first.
 
     --- Reliability guarantees ----------------------------------------------
       - The previously-generated file (if any) is preserved on every failure
-        path. We rename it to a `.bak` sibling and only delete the backup once
-        a fresh, complete draft has been written successfully.
+        path: it is only ever replaced by the os.replace() at the end of a
+        complete, successful write.
       - The final write is atomic — a Ctrl-C or crash during disk write leaves
-        either the previous file (via the backup) or the new file, never a
-        truncated mix.
+        either the previous file or the new file, never a truncated mix and
+        never no file at all.
       - If the chapter is approved but the fact-fix revision crashes, we mark
         the output as `unverified` rather than silently writing a draft we know
         contains hallucinated paths/structs.
@@ -4358,7 +5099,6 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
     title = chapter["title"]
     output_file = chapter.get("output_file", "README.md")
     output_path = os.path.join(SRC_ROOT, output_file)
-    backup_path = output_path + ".freebsd-docs.bak"
 
     print(f"\n{'=' * 70}")
     print(f"  Chapter: {title}")
@@ -4403,403 +5143,462 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
         print("  [dry-run] would generate README.md")
         return False
 
-    # NOTE: We deliberately do NOT move the existing output aside up-front.
-    # When `output_file` is something like `README.md` and the chapter's
-    # `source_files` *also* lists `README.md`, renaming it before the writer
-    # runs would prevent the writer from reading its own source. Instead we
-    # back up just before the atomic write below, so the rename window is
-    # narrow and never overlaps tool reads.
-    had_backup = False
+    # NOTE: the existing output is never moved aside. When `output_file` is
+    # something like `README.md` and the chapter's `source_files` *also*
+    # lists `README.md`, the writer must still be able to read it, and
+    # _atomic_write's os.replace() already guarantees a reader sees either
+    # the old file or the new one. The rename-to-.bak dance that used to
+    # precede the write added nothing but a window with NO file at the path
+    # and a stale `.freebsd-docs.bak` after a kill mid-window.
 
     # Per-chapter tool-use accumulator. Every `_run_agent` call below
     # passes this in, and we emit a banner just before returning. See
     # `_collect_tool_stats` / `_format_stats_banner` for the shape.
     stats: dict = {}
 
-    success = False
+    # ---- Pass 1: initial draft ----
+    prompt = build_chapter_prompt(chapter)
+    print("  [draft] writing initial chapter ...")
+
     try:
-        # ---- Pass 1: initial draft ----
-        prompt = build_chapter_prompt(chapter)
-        print("  [draft] writing initial chapter ...")
+        draft = _run_agent(writer, "draft", prompt, stats=stats)
+    except Exception as e:
+        print(f"  ✗ initial draft failed: {e}")
+        return False
+
+    # Defensive: if the very first draft is a stub, retry once with a
+    # pointed reminder. We've observed the writer drift into
+    # "I'm a coding agent that writes files" mode — it builds the
+    # content, hits the open() ban, and eventually returns a status
+    # string ("README.md successfully written...") via final_answer
+    # instead of the chapter. _looks_like_stub catches that. A single
+    # retry with an even more explicit prompt tends to recover.
+    if _looks_like_stub(draft):
+        print("  ⚠ initial draft looks truncated/stub — retrying once "
+              "with explicit final_answer instructions ...")
+        retry_prompt = (
+            prompt
+            + "\n\n---\n\n"
+            + "**RETRY — your previous attempt was rejected as a stub.**\n\n"
+            + "You likely returned a short status string (e.g.\n"
+            + "'README.md successfully written...') or tried to write\n"
+            + "the chapter to a file. NEITHER works.\n\n"
+            + "Do this instead, exactly:\n"
+            + "1. Build the complete Markdown content as a Python string\n"
+            + "   variable (call it `content`).\n"
+            + "2. Call `final_answer(content)`. The return value of\n"
+            + "   final_answer IS the chapter — it must be the full\n"
+            + "   Markdown body starting with `# " + chapter['title'] + "`.\n"
+            + "3. Do NOT call open(), Path.write_text, or any file I/O.\n"
+            + "   They are forbidden and will raise InterpreterError.\n"
+            + "4. The pipeline writes the file once you return. Your job\n"
+            + "   is to return the content string — nothing else.\n"
+        )
+        try:
+            draft = _run_agent(writer, "draft-retry", retry_prompt,
+                               stats=stats)
+        except Exception as e:
+            print(f"  ✗ initial draft retry failed: {e}")
+            return False
+        if _looks_like_stub(draft):
+            print("  ✗ initial draft retry still produced a stub — "
+                  "aborting chapter")
+            return False
+        print("  ✓ retry produced a real draft, continuing")
+
+    # ---- Review + revision loop ----
+    # Strict gate: only stop when the reviewer truly approves. JSON parse
+    # failures get one retry instead of being treated as approval.
+    #
+    # Best-draft tracking: revisions can regress. We've seen rounds go
+    # 3/7 → 6/7 → 5/7, with the writer introducing new hallucinations
+    # while patching old ones. Without this tracker we'd write the
+    # last (worse) draft. Instead we keep the draft from the round
+    # with the fewest FAIL criteria; ties go to the *later* round
+    # (later drafts have had more issues addressed even if criteria
+    # count is unchanged). best_fails starts at _N_CRITERIA + 1 —
+    # strictly worse than any real review (max possible is
+    # _N_CRITERIA) — so the very first graded draft always wins on
+    # first comparison.
+    warnings: List[str] = []
+    revision = 0
+    approved = False
+    parse_retry_used = False
+    best_draft = draft
+    best_fails = _N_CRITERIA + 1
+    best_round = 0
+    last_fails: Optional[int] = None  # fail_count of the most recent graded round
+    # The draft `last_fails` belongs to. When this is not `draft`, the
+    # current draft was never graded (a revision whose review then
+    # crashed or would not parse) and must not ship over a reviewed one.
+    graded_draft: Optional[str] = None
+    revisions_done = 0
+
+    # Up to max_revisions REWRITES, and every rewrite is reviewed: the
+    # loop runs max_revisions + 1 review rounds, and the last round only
+    # grades. Before this, the final revision was written after the last
+    # review and shipped ungraded -- it beat the best reviewed draft by
+    # default, and the rollback below compared `last_fails` of the draft
+    # BEFORE it, i.e. a score belonging to a different text.
+    while max_revisions > 0 and revision <= max_revisions:
+        revision += 1
+        print(f"  [review {revision}] evaluating draft ...")
 
         try:
-            draft = _run_agent(writer, "draft", prompt, stats=stats)
+            review_prompt = build_review_prompt(chapter, draft)
+            review_raw = _run_agent(reviewer, f"review {revision}",
+                                    review_prompt, stats=stats)
         except Exception as e:
-            print(f"  ✗ initial draft failed: {e}")
-            return False
+            print(f"  ✗ review {revision} failed: {e}")
+            break
 
-        # Defensive: if the very first draft is a stub, retry once with a
-        # pointed reminder. We've observed the writer drift into
-        # "I'm a coding agent that writes files" mode — it builds the
-        # content, hits the open() ban, and eventually returns a status
-        # string ("README.md successfully written...") via final_answer
-        # instead of the chapter. _looks_like_stub catches that. A single
-        # retry with an even more explicit prompt tends to recover.
-        if _looks_like_stub(draft):
-            print("  ⚠ initial draft looks truncated/stub — retrying once "
-                  "with explicit final_answer instructions ...")
-            retry_prompt = (
-                prompt
-                + "\n\n---\n\n"
-                + "**RETRY — your previous attempt was rejected as a stub.**\n\n"
-                + "You likely returned a short status string (e.g.\n"
-                + "'README.md successfully written...') or tried to write\n"
-                + "the chapter to a file. NEITHER works.\n\n"
-                + "Do this instead, exactly:\n"
-                + "1. Build the complete Markdown content as a Python string\n"
-                + "   variable (call it `content`).\n"
-                + "2. Call `final_answer(content)`. The return value of\n"
-                + "   final_answer IS the chapter — it must be the full\n"
-                + "   Markdown body starting with `# " + chapter['title'] + "`.\n"
-                + "3. Do NOT call open(), Path.write_text, or any file I/O.\n"
-                + "   They are forbidden and will raise InterpreterError.\n"
-                + "4. The pipeline writes the file once you return. Your job\n"
-                + "   is to return the content string — nothing else.\n"
-            )
-            try:
-                draft = _run_agent(writer, "draft-retry", retry_prompt,
-                                   stats=stats)
-            except Exception as e:
-                print(f"  ✗ initial draft retry failed: {e}")
-                return False
-            if _looks_like_stub(draft):
-                print("  ✗ initial draft retry still produced a stub — "
-                      "aborting chapter")
-                return False
-            print("  ✓ retry produced a real draft, continuing")
+        review_json = _extract_json(review_raw)
+        if review_json is None:
+            if not parse_retry_used:
+                parse_retry_used = True
+                print(f"  ⚠ review {revision}: could not parse JSON, retrying once")
+                revision -= 1   # don't consume a revision slot for a parse retry
+                continue
+            print(f"  ⚠ review {revision}: JSON unparseable twice — "
+                  "treating chapter as NOT approved")
+            break
 
-        # ---- Review + revision loop ----
-        # Strict gate: only stop when the reviewer truly approves. JSON parse
-        # failures get one retry instead of being treated as approval.
+        grade = review_json.get("grade", "UNKNOWN")
+        issues = review_json.get("issues", []) or []
+        praise = review_json.get("praise", []) or []
+        criteria = review_json.get("criteria", {}) or {}
+        # Only populated when DAEMONDOCS_RATIONALE_ENUM=1. Read with a
+        # tolerant .get so a control-arm review (no such key) and a
+        # treatment-arm review that returned a non-list both degrade to
+        # []. Deliberately NOT fed into the approval gate,
+        # `_criteria_fail_count`, or `total_issues`: the gate must stay
+        # criteria-driven, `best_fails` must stay comparable across arms,
+        # and the fact-fix loop excludes model-generated readability
+        # findings. This exists purely so the A/B has a per-round scalar
+        # in the runner logs — review JSON is never persisted, so without
+        # it there is nothing to measure afterwards.
+        rationale_missing = review_json.get("rationale_missing", []) or []
+        if not isinstance(rationale_missing, list):
+            rationale_missing = []
+
+        fail_count = _criteria_fail_count(criteria)
+        # Suffix is absent when the list is empty, so control-arm logs
+        # stay byte-identical to what they were before step 3.
+        rat = (f"  rationale_missing={len(rationale_missing)}"
+               if rationale_missing else "")
+        print(f"         grade={grade}  "
+              f"({_N_CRITERIA - fail_count}/{_N_CRITERIA} criteria pass)"
+              f"{rat}")
+        # Print every issue and every praise — truncating these hides
+        # the diagnostic information needed to figure out why the
+        # reviewer didn't approve. The log is verbose by design.
+        if issues:
+            for iss in issues:
+                print(f"         - {iss}")
+        if praise:
+            for p in praise:
+                print(f"         ✓ {p}")
+
+        # Track the best draft we've seen so far (fewest FAIL criteria).
+        # `<=` not `<`: ties go to the more recent round because later
+        # drafts have had earlier issues addressed even when the FAIL
+        # count is unchanged.
+        last_fails = fail_count
+        graded_draft = draft
+        if fail_count <= best_fails:
+            best_draft = draft
+            best_fails = fail_count
+            best_round = revision
+
+        if _review_passes(review_json):
+            print(f"  [review {revision}] chapter passes — no revision needed")
+            approved = True
+            break
+
+        if revision > max_revisions:
+            # Grading-only round: the last revision has now been
+            # reviewed and no revision slot remains.
+            break
+
+        # ---- Revision pass ----
+        print(f"  [revision {revision}] rewriting to address "
+              f"{len(issues) or fail_count} issue(s) ...")
+
+        try:
+            revision_prompt = build_revision_prompt(chapter, draft, review_raw)
+            new_draft = _run_agent(writer, f"revision {revision}",
+                                   revision_prompt, stats=stats)
+        except Exception as e:
+            print(f"  ✗ revision {revision} failed: {e}")
+            break
+
+        # If the revision came back as a tool-call stub (writer hit
+        # max_steps before emitting a `final_answer()`), keep the
+        # previous draft instead of writing a 15-line shred over a
+        # 200-line chapter. The reviewer's complaints persist, but
+        # the reader gets readable prose.
+        if _looks_like_stub(new_draft):
+            print(f"  ⚠ revision {revision}: output looks truncated/stub — "
+                  f"keeping prior draft")
+            warnings.append(
+                f"revision {revision} truncated — kept prior draft")
+            # Don't continue revising on top of broken state.
+            break
+        draft = new_draft
+        revisions_done += 1
+
+    if max_revisions > 0 and not approved:
+        print("  ⚠ review loop exited without explicit approval — "
+              "writing draft but flagging as unverified")
+        # Roll back to the best draft we saw if revisions regressed.
+        # We've observed rounds going 3/7 → 6/7 → 5/7 where the final
+        # draft has more hallucinations than an earlier round.
+        # Only roll back when the current draft is *strictly* worse
+        # than the best one seen — equal-quality later rounds keep
+        # the more recent draft (later prose tends to be cleaner).
         #
-        # Best-draft tracking: revisions can regress. We've seen rounds go
-        # 3/7 → 6/7 → 5/7, with the writer introducing new hallucinations
-        # while patching old ones. Without this tracker we'd write the
-        # last (worse) draft. Instead we keep the draft from the round
-        # with the fewest FAIL criteria; ties go to the *later* round
-        # (later drafts have had more issues addressed even if criteria
-        # count is unchanged). best_fails starts at _N_CRITERIA + 1 —
-        # strictly worse than any real review (max possible is
-        # _N_CRITERIA) — so the very first graded draft always wins on
-        # first comparison.
-        warnings: List[str] = []
-        revision = 0
-        approved = False
-        parse_retry_used = False
-        best_draft = draft
-        best_fails = _N_CRITERIA + 1
-        best_round = 0
-        last_fails: Optional[int] = None  # fail_count of the most recent graded round
-
-        while max_revisions > 0 and revision < max_revisions:
-            revision += 1
-            print(f"  [review {revision}] evaluating draft ...")
-
-            try:
-                review_prompt = build_review_prompt(chapter, draft)
-                review_raw = _run_agent(reviewer, f"review {revision}",
-                                        review_prompt, stats=stats)
-            except Exception as e:
-                print(f"  ✗ review {revision} failed: {e}")
-                break
-
-            review_json = _extract_json(review_raw)
-            if review_json is None:
-                if not parse_retry_used:
-                    parse_retry_used = True
-                    print(f"  ⚠ review {revision}: could not parse JSON, retrying once")
-                    revision -= 1   # don't consume a revision slot for a parse retry
-                    continue
-                print(f"  ⚠ review {revision}: JSON unparseable twice — "
-                      "treating chapter as NOT approved")
-                break
-
-            grade = review_json.get("grade", "UNKNOWN")
-            issues = review_json.get("issues", []) or []
-            praise = review_json.get("praise", []) or []
-            criteria = review_json.get("criteria", {}) or {}
-            # Only populated when DAEMONDOCS_RATIONALE_ENUM=1. Read with a
-            # tolerant .get so a control-arm review (no such key) and a
-            # treatment-arm review that returned a non-list both degrade to
-            # []. Deliberately NOT fed into the approval gate,
-            # `_criteria_fail_count`, or `total_issues`: the gate must stay
-            # criteria-driven, `best_fails` must stay comparable across arms,
-            # and the fact-fix loop excludes model-generated readability
-            # findings. This exists purely so the A/B has a per-round scalar
-            # in the runner logs — review JSON is never persisted, so without
-            # it there is nothing to measure afterwards.
-            rationale_missing = review_json.get("rationale_missing", []) or []
-            if not isinstance(rationale_missing, list):
-                rationale_missing = []
-
-            fail_count = _criteria_fail_count(criteria)
-            # Suffix is absent when the list is empty, so control-arm logs
-            # stay byte-identical to what they were before step 3.
-            rat = (f"  rationale_missing={len(rationale_missing)}"
-                   if rationale_missing else "")
-            print(f"         grade={grade}  "
-                  f"({_N_CRITERIA - fail_count}/{_N_CRITERIA} criteria pass)"
-                  f"{rat}")
-            # Print every issue and every praise — truncating these hides
-            # the diagnostic information needed to figure out why the
-            # reviewer didn't approve. The log is verbose by design.
-            if issues:
-                for iss in issues:
-                    print(f"         - {iss}")
-            if praise:
-                for p in praise:
-                    print(f"         ✓ {p}")
-
-            # Track the best draft we've seen so far (fewest FAIL criteria).
-            # `<=` not `<`: ties go to the more recent round because later
-            # drafts have had earlier issues addressed even when the FAIL
-            # count is unchanged.
-            last_fails = fail_count
-            if fail_count <= best_fails:
-                best_draft = draft
-                best_fails = fail_count
-                best_round = revision
-
-            if _review_passes(review_json):
-                print(f"  [review {revision}] chapter passes — no revision needed")
-                approved = True
-                break
-
-            # ---- Revision pass ----
-            print(f"  [revision {revision}] rewriting to address "
-                  f"{len(issues) or fail_count} issue(s) ...")
-
-            try:
-                revision_prompt = build_revision_prompt(chapter, draft, review_raw)
-                new_draft = _run_agent(writer, f"revision {revision}",
-                                       revision_prompt, stats=stats)
-            except Exception as e:
-                print(f"  ✗ revision {revision} failed: {e}")
-                break
-
-            # If the revision came back as a tool-call stub (writer hit
-            # max_steps before emitting a `final_answer()`), keep the
-            # previous draft instead of writing a 15-line shred over a
-            # 200-line chapter. The reviewer's complaints persist, but
-            # the reader gets readable prose.
-            if _looks_like_stub(new_draft):
-                print(f"  ⚠ revision {revision}: output looks truncated/stub — "
-                      f"keeping prior draft")
+        # A draft that was never graded (its review crashed or would not
+        # parse) also yields to the best reviewed one: shipping it would
+        # trust a score that belongs to a different text.
+        if best_round > 0 and draft is not best_draft:
+            if draft is not graded_draft:
+                print(f"  [rollback] latest draft was never reviewed — "
+                      f"using revision {best_round} "
+                      f"({_N_CRITERIA - best_fails}/{_N_CRITERIA}) instead")
                 warnings.append(
-                    f"revision {revision} truncated — kept prior draft")
-                # Don't continue revising on top of broken state.
-                break
-            draft = new_draft
-
-        if max_revisions > 0 and not approved:
-            print("  ⚠ review loop exited without explicit approval — "
-                  "writing draft but flagging as unverified")
-            # Roll back to the best draft we saw if revisions regressed.
-            # We've observed rounds going 3/7 → 6/7 → 5/7 where the final
-            # draft has more hallucinations than an earlier round.
-            # Only roll back when the current draft is *strictly* worse
-            # than the best one seen — equal-quality later rounds keep
-            # the more recent draft (later prose tends to be cleaner).
-            if (
-                best_round > 0
-                and best_round != revision
-                and last_fails is not None
-                and last_fails > best_fails
-            ):
+                    f"latest revision was never reviewed; kept revision "
+                    f"{best_round} "
+                    f"({_N_CRITERIA - best_fails}/{_N_CRITERIA} criteria)"
+                )
+            else:
                 print(f"  [rollback] revision {revision} regressed "
                       f"({_N_CRITERIA - last_fails}/{_N_CRITERIA}) — using "
                       f"revision {best_round} "
                       f"({_N_CRITERIA - best_fails}/{_N_CRITERIA}) instead")
-                draft = best_draft
                 warnings.append(
                     f"revisions regressed; kept revision {best_round} "
                     f"({_N_CRITERIA - best_fails}/{_N_CRITERIA} criteria) over "
                     f"revision {revision} "
                     f"({_N_CRITERIA - last_fails}/{_N_CRITERIA})"
                 )
+            draft = best_draft
 
-        # ---- Fact-checking pass ----
-        print("  [fact-check] verifying paths, structs, funcs, options, "
-              "dtrace probes ...")
-        # Named phase so a hang-detector dump says "fact-check" rather
-        # than just showing a stack. This is the phase that wedged for
-        # 6.8 hours on 2026-08-22 with no output at all.
+    # ---- Fact-checking pass ----
+    print("  [fact-check] verifying paths, structs, funcs, options, "
+          "dtrace probes ...")
+    fact_fix_failed = False
+    # Banner text when fact_fix_failed is set; replaced when the cause
+    # is something other than the fact-fix rewrite itself.
+    fact_fail_note = ("fact-check revision failed — paths/structs may "
+                      "be hallucinated")
+    # A crash here used to propagate out of run_chapter and lose a
+    # chapter the reviewer may already have approved. Ship it under the
+    # UNVERIFIED banner instead: nothing in it was checked.
+    #
+    # Named phase so a hang-detector dump says "fact-check" rather
+    # than just showing a stack. This is the phase that wedged for
+    # 6.8 hours on 2026-08-22 with no output at all.
+    try:
         with heartbeat(f"fact-check: {title}"):
             facts = fact_check_draft(
                 draft, SRC_ROOT,
                 extra_search_dirs=chapter.get("extra_search_dirs"),
             )
-        fact_check_clean = facts['total_issues'] == 0
-        fact_fix_failed = False
+    except Exception as e:
+        print(f"  ✗ fact-check failed: {type(e).__name__}: {e} — "
+              f"writing the draft unverified")
+        facts = None
+        fact_fix_failed = True
+        fact_fail_note = ("fact-check crashed — no path/struct/function "
+                          "claim was verified")
+    fact_check_clean = facts is not None and facts['total_issues'] == 0
+    pre_fix_draft = draft
 
-        if not fact_check_clean:
-            print(f"         found {facts['total_issues']} issue(s):")
-            if facts['file_paths_not_found']:
-                print(f"         - missing paths: {', '.join(facts['file_paths_not_found'])}")
-            if facts['file_paths_corrected']:
-                for old, right in (x.split(' → ') for x in facts['file_paths_corrected']):
-                    print(f"         - path correction: `{old}` → `{right}`")
-            if facts['structs_not_found']:
-                print(f"         - missing structs: {', '.join(facts['structs_not_found'])}")
-            if facts['funcs_not_found']:
-                print(f"         - missing functions: {', '.join(facts['funcs_not_found'])}")
-            if facts.get('func_sigs_mismatch'):
-                print(f"         - signature arity mismatches: "
-                      f"{'; '.join(facts['func_sigs_mismatch'])}")
-            if facts.get('kernel_options_not_found'):
-                print(f"         - missing kernel options: "
-                      f"{', '.join(facts['kernel_options_not_found'])}")
-            if facts.get('dtrace_probes_not_found'):
-                print(f"         - missing dtrace probes: "
-                      f"{', '.join(facts['dtrace_probes_not_found'])}")
+    if facts is None:
+        pass
+    elif not fact_check_clean:
+        print(f"         found {facts['total_issues']} issue(s):")
+        _print_fact_issues(facts)
 
-            print("  [fact-fix] rewriting to address fact-check issues ...")
-            try:
-                fact_prompt = _build_fact_check_prompt(chapter, draft, facts)
-                new_draft = _run_agent(writer, "fact-fix", fact_prompt,
-                                       stats=stats)
-                if _looks_like_stub(new_draft):
-                    # Hit max_steps before producing prose, or drifted into
-                    # returning a status string. ONE retry with an explicit
-                    # final_answer reminder, mirroring the initial-draft
-                    # stub-retry above — same drift, same recovery.
-                    #
-                    # Why retry here at all, when this stage deliberately
-                    # did not: the fallback is not "slightly worse prose",
-                    # it is SHIPPING KNOWN HALLUCINATIONS. fact-check has
-                    # already named specific fabricated symbols; keeping the
-                    # pre-fact-fix draft keeps every one of them and only
-                    # flags the file. ch21 (pf) shipped that way on
-                    # 2026-08-27 -- reviewer PASS 8/8, then fact-check found
-                    # hallucinated DTrace probes and a bogus pf_state_cmp
-                    # sub-struct, fact-fix stubbed, and the fabrications
-                    # went out under an UNVERIFIED banner.
-                    #
-                    # Still bounded and still fails safe: exactly one extra
-                    # call, and if the retry also stubs we keep the
-                    # pre-fact-fix draft and mark fact_fix_failed exactly as
-                    # before. The banner behaviour is unchanged.
-                    print("  ⚠ fact-fix: output looks truncated/stub — "
-                          "retrying once with explicit final_answer "
-                          "instructions ...")
-                    fact_retry_prompt = (
-                        fact_prompt
-                        + "\n\n---\n\n"
-                        + "**RETRY — your previous attempt was rejected as "
-                          "a stub.**\n\n"
-                        + "You likely returned a short status string, a\n"
-                        + "summary of your edits, or ran out of steps before\n"
-                        + "returning prose. Neither works.\n\n"
-                        + "Do this instead, exactly:\n"
-                        + "1. Build the COMPLETE corrected chapter as a\n"
-                        + "   Python string variable (call it `content`) —\n"
-                        + "   the whole document, not just the fixed parts\n"
-                        + "   and not a description of what you changed.\n"
-                        + "2. Call `final_answer(content)`. Its return value\n"
-                        + "   IS the chapter; it must be the full Markdown\n"
-                        + "   body starting with `# " + chapter['title'] + "`.\n"
-                        + "3. Do NOT call open(), Path.write_text, or any\n"
-                        + "   file I/O. They raise InterpreterError.\n"
-                        + "4. Keep every section that was already correct\n"
-                        + "   verbatim. Only the flagged claims change.\n"
-                    )
-                    try:
-                        retry_draft = _run_agent(writer, "fact-fix-retry",
-                                                 fact_retry_prompt,
-                                                 stats=stats)
-                    except Exception as e:
-                        print(f"  ✗ fact-fix retry failed: {e}")
-                        retry_draft = ""
-                    if retry_draft and not _looks_like_stub(retry_draft):
-                        print("  ✓ fact-fix retry produced a real draft")
-                        draft = retry_draft
-                    else:
-                        print("  ⚠ fact-fix retry still stubbed — "
-                              "keeping pre-fact-fix draft")
-                        fact_fix_failed = True
+        print("  [fact-fix] rewriting to address fact-check issues ...")
+        try:
+            fact_prompt = _build_fact_check_prompt(chapter, draft, facts)
+            new_draft = _run_agent(writer, "fact-fix", fact_prompt,
+                                   stats=stats)
+            if _looks_like_stub(new_draft):
+                # Hit max_steps before producing prose, or drifted into
+                # returning a status string. ONE retry with an explicit
+                # final_answer reminder, mirroring the initial-draft
+                # stub-retry above — same drift, same recovery.
+                #
+                # Why retry here at all, when this stage deliberately
+                # did not: the fallback is not "slightly worse prose",
+                # it is SHIPPING KNOWN HALLUCINATIONS. fact-check has
+                # already named specific fabricated symbols; keeping the
+                # pre-fact-fix draft keeps every one of them and only
+                # flags the file. ch21 (pf) shipped that way on
+                # 2026-08-27 -- reviewer PASS 8/8, then fact-check found
+                # hallucinated DTrace probes and a bogus pf_state_cmp
+                # sub-struct, fact-fix stubbed, and the fabrications
+                # went out under an UNVERIFIED banner.
+                #
+                # Still bounded and still fails safe: exactly one extra
+                # call, and if the retry also stubs we keep the
+                # pre-fact-fix draft and mark fact_fix_failed exactly as
+                # before. The banner behaviour is unchanged.
+                print("  ⚠ fact-fix: output looks truncated/stub — "
+                      "retrying once with explicit final_answer "
+                      "instructions ...")
+                fact_retry_prompt = (
+                    fact_prompt
+                    + "\n\n---\n\n"
+                    + "**RETRY — your previous attempt was rejected as "
+                      "a stub.**\n\n"
+                    + "You likely returned a short status string, a\n"
+                    + "summary of your edits, or ran out of steps before\n"
+                    + "returning prose. Neither works.\n\n"
+                    + "Do this instead, exactly:\n"
+                    + "1. Build the COMPLETE corrected chapter as a\n"
+                    + "   Python string variable (call it `content`) —\n"
+                    + "   the whole document, not just the fixed parts\n"
+                    + "   and not a description of what you changed.\n"
+                    + "2. Call `final_answer(content)`. Its return value\n"
+                    + "   IS the chapter; it must be the full Markdown\n"
+                    + "   body starting with `# " + chapter['title'] + "`.\n"
+                    + "3. Do NOT call open(), Path.write_text, or any\n"
+                    + "   file I/O. They raise InterpreterError.\n"
+                    + "4. Keep every section that was already correct\n"
+                    + "   verbatim. Only the flagged claims change.\n"
+                )
+                try:
+                    retry_draft = _run_agent(writer, "fact-fix-retry",
+                                             fact_retry_prompt,
+                                             stats=stats)
+                except Exception as e:
+                    print(f"  ✗ fact-fix retry failed: {e}")
+                    retry_draft = ""
+                if retry_draft and not _looks_like_stub(retry_draft):
+                    print("  ✓ fact-fix retry produced a real draft")
+                    draft = retry_draft
                 else:
-                    draft = new_draft
-            except Exception as e:
-                # The draft we have still contains the known hallucinations.
-                # Mark it so a reader knows not to trust path/struct claims.
-                print(f"  ✗ fact-check revision failed: {e}")
-                fact_fix_failed = True
+                    print("  ⚠ fact-fix retry still stubbed — "
+                          "keeping pre-fact-fix draft")
+                    fact_fix_failed = True
+            else:
+                draft = new_draft
+        except Exception as e:
+            # The draft we have still contains the known hallucinations.
+            # Mark it so a reader knows not to trust path/struct claims.
+            print(f"  ✗ fact-check revision failed: {e}")
+            fact_fix_failed = True
+    else:
+        print("         all claims verified — no issues found")
+
+    # ---- Fact-fix verification ----
+    # The fact-fix output used to ship unchecked. Two failure shapes are
+    # caught here, both only when a fact-fix draft was actually accepted:
+    #   - a FRAGMENT: long enough and H2-bearing enough to pass
+    #     _looks_like_stub, but a sliver of the chapter (the writer
+    #     returned just the corrected section). Keep the pre-fix draft.
+    #   - claims still unverifiable after the rewrite. Re-run the same
+    #     fact-check; it is cheap because _FACT_CHECK_CACHE already holds
+    #     every symbol the first pass looked up, so only symbols the fix
+    #     introduced cost a grep.
+    # Either way the chapter still ships, under the UNVERIFIED banner.
+    if facts is not None and not fact_check_clean and not fact_fix_failed:
+        fixed_len = len(draft.strip())
+        pre_len = len(pre_fix_draft.strip())
+        if pre_len and fixed_len < _FACT_FIX_MIN_KEEP_RATIO * pre_len:
+            print(f"  ⚠ fact-fix: output is {fixed_len} chars against "
+                  f"{pre_len} before ({fixed_len / pre_len:.0%}) — looks "
+                  f"like a fragment, keeping pre-fact-fix draft")
+            draft = pre_fix_draft
+            fact_fix_failed = True
+            fact_fail_note = ("fact-fix returned a fragment of the "
+                              "chapter; kept the pre-fix draft — "
+                              "paths/structs may be hallucinated")
         else:
-            print("         all claims verified — no issues found")
-
-        # ---- Mermaid sanitizer ----
-        # Catches subgraph/node id collisions that make Mermaid refuse
-        # to render with a "would create a cycle" error. Idempotent and
-        # cheap; runs unconditionally so a writer that ignores the
-        # corresponding prompt rule still ships a renderable diagram.
-        # See _sanitize_mermaid_flowchart for the post-mortem.
-        sanitized = _sanitize_mermaid_blocks(draft)
-        if sanitized != draft:
-            print("  [mermaid] rewrote subgraph id(s) to break "
-                  "node-id collision")
-            draft = sanitized
-
-        # ---- Final output ----
-        if not draft.startswith(f"# {title}"):
-            draft = f"# {title}\n\n" + draft
-
-        # Annotate quality issues at the top so they're impossible to miss.
-        # `warnings` was initialised earlier in this function so the
-        # revision/fact-fix stub-detection path can append to it.
-        if max_revisions > 0 and not approved:
-            warnings.append("reviewer did not explicitly approve this draft")
-        if fact_fix_failed:
-            warnings.append("fact-check revision failed — paths/structs may be hallucinated")
-        if warnings:
-            warning_block = (
-                "> ⚠ **UNVERIFIED DRAFT** — "
-                + "; ".join(warnings)
-                + ". Treat claims as suspect until manually reviewed.\n\n"
-            )
-            # Insert after the H1 title
-            head, sep, tail = draft.partition("\n")
-            draft = head + sep + "\n" + warning_block + tail
-
-        # Provenance footer (LLM model + timestamp).
-        draft = draft.rstrip() + _provenance_footer()
-
-        # Back up the previous file (if any) just before we overwrite it.
-        # Done late on purpose — see the note at the top of run_chapter().
-        if os.path.exists(output_path):
+            print("  [fact-recheck] verifying the fact-fixed draft ...")
             try:
-                os.rename(output_path, backup_path)
-                had_backup = True
-            except OSError as e:
-                print(f"  ⚠ could not back up existing {output_path}: {e}")
+                with heartbeat(f"fact-recheck: {title}"):
+                    recheck = fact_check_draft(
+                        draft, SRC_ROOT,
+                        extra_search_dirs=chapter.get("extra_search_dirs"),
+                    )
+            except Exception as e:
+                print(f"  ✗ fact-recheck failed: {type(e).__name__}: {e}")
+                fact_fix_failed = True
+                fact_fail_note = ("fact-check of the fact-fixed draft "
+                                  "crashed — fixes are unverified")
+            else:
+                remaining = recheck['total_issues']
+                if remaining:
+                    print(f"  ⚠ fact-recheck: {remaining} issue(s) remain "
+                          f"after fact-fix (was {facts['total_issues']}):")
+                    _print_fact_issues(recheck)
+                    fact_fix_failed = True
+                    fact_fail_note = (
+                        f"fact-check still reports {remaining} issue(s) "
+                        f"after fact-fix (was {facts['total_issues']}) — "
+                        f"paths/structs may be hallucinated")
+                else:
+                    print("         fact-fixed draft verifies clean")
 
-        # Atomic write — a crash here leaves either the backup or the new file.
+    # ---- Mermaid sanitizer ----
+    # Catches subgraph/node id collisions that make Mermaid refuse
+    # to render with a "would create a cycle" error. Idempotent and
+    # cheap; runs unconditionally so a writer that ignores the
+    # corresponding prompt rule still ships a renderable diagram.
+    # See _sanitize_mermaid_flowchart for the post-mortem.
+    sanitized = _sanitize_mermaid_blocks(draft)
+    if sanitized != draft:
+        print("  [mermaid] rewrote subgraph id(s) to break "
+              "node-id collision")
+        draft = sanitized
+
+    # ---- Final output ----
+    # Leading blank lines must go first: the banner below is inserted
+    # after the FIRST line, and a bare startswith() read "\n\n# Title"
+    # as title-less and prepended a second H1.
+    draft = draft.lstrip()
+    if not draft.startswith(f"# {title}"):
+        draft = f"# {title}\n\n" + draft
+
+    # Annotate quality issues at the top so they're impossible to miss.
+    # `warnings` was initialised earlier in this function so the
+    # revision/fact-fix stub-detection path can append to it.
+    if max_revisions > 0 and not approved:
+        warnings.append("reviewer did not explicitly approve this draft")
+    if fact_fix_failed:
+        warnings.append(fact_fail_note)
+    if warnings:
+        warning_block = (
+            "> ⚠ **UNVERIFIED DRAFT** — "
+            + "; ".join(warnings)
+            + ". Treat claims as suspect until manually reviewed.\n\n"
+        )
+        # Insert after the H1 title
+        head, sep, tail = draft.partition("\n")
+        draft = head + sep + "\n" + warning_block + tail
+
+    # Provenance footer (LLM model + timestamp).
+    draft = draft.rstrip() + _provenance_footer()
+
+    # Atomic write — a crash here leaves either the previous file or the
+    # new one at output_path, never neither and never a partial mix.
+    # Held under the navigation lock so another runner's nav rewrite,
+    # which reads then rewrites every README, cannot overwrite it.
+    with _shared_lock("navigation"):
         _atomic_write(output_path, draft)
-        success = True
 
-        lines = draft.count("\n")
-        rev_label = f" after {revision} revision(s)" if revision > 0 else ""
-        print(f"  ✓ wrote {lines} lines to {output_path}{rev_label}")
-        banner = _format_stats_banner(stats)
-        if banner:
-            print(banner)
-        return True
-
-    finally:
-        # Commit-or-rollback semantics for the previous output.
-        if had_backup:
-            if success:
-                # Fresh draft is on disk; drop the backup.
-                try:
-                    os.remove(backup_path)
-                except OSError:
-                    pass
-            elif not os.path.exists(output_path):
-                # Nothing was written; restore the previous good file.
-                try:
-                    os.rename(backup_path, output_path)
-                    print(f"  restored previous {output_path} from backup")
-                except OSError as e:
-                    print(f"  ✗ could not restore backup: {e}")
+    lines = draft.count("\n")
+    rev_label = (f" after {revisions_done} revision(s)"
+                 if revisions_done > 0 else "")
+    print(f"  ✓ wrote {lines} lines to {output_path}{rev_label}")
+    banner = _format_stats_banner(stats)
+    if banner:
+        print(banner)
+    return True
 
 
 # --- Mermaid post-process sanitizer ---------------------------------------
@@ -5123,8 +5922,8 @@ def _sanitize_chapter_links(
     dropped += deduped
     if dropped:
         # Collapse the blank-line runs that dropping list items can leave
-        # behind, but keep paragraph separation.
-        new_content = re.sub(r"\n{3,}", "\n\n", new_content)
+        # behind, but keep paragraph separation (and code blocks intact).
+        new_content = _collapse_blank_runs(new_content)
     return new_content, rewritten, dropped
 
 
@@ -5305,7 +6104,7 @@ def _sanitize_doc_urls(content: str, current_file: str) -> Tuple[str, int]:
 
     new_content = "\n".join(out_lines)
     if dropped:
-        new_content = re.sub(r"\n{3,}", "\n\n", new_content)
+        new_content = _collapse_blank_runs(new_content)
     return new_content, dropped
 
 
@@ -5425,10 +6224,34 @@ _MANREF_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_+.-]*)\(([1-9][a-z]*)\)"
 )
 
-# Matches any fenced code block (``` … ```), used to mask out regions
-# where we should NOT rewrite man references (the content is sample
-# code, not prose).
-_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+# Matches any fenced code block (``` … ```), fences included, used to mask
+# out regions where prose rewriters must not touch (the content is sample
+# code, not prose): the man-ref linker and `_collapse_blank_runs`.
+#
+# Deliberately NOT named `_FENCED_BLOCK_RE`. That name is also bound near
+# the struct verifier to a different pattern (captures the body, requires a
+# newline after the opening fence), and the later binding won at import, so
+# this linker silently ran on the other regex and left single-line ```
+# blocks unmasked.
+_CODE_FENCE_SPAN_RE = re.compile(r"```.*?```", re.DOTALL)
+
+
+def _collapse_blank_runs(text: str) -> str:
+    """Squeeze runs of 2+ blank lines to one, OUTSIDE fenced code blocks.
+
+    The sanitizers call this to tidy the gap a dropped list item leaves.
+    A whole-document `\\n{3,}` substitution also rewrote code samples,
+    where blank lines can be significant (a verbatim source excerpt, a
+    heredoc, a Makefile). Fenced spans are copied through untouched.
+    """
+    out: List[str] = []
+    last = 0
+    for m in _CODE_FENCE_SPAN_RE.finditer(text):
+        out.append(re.sub(r"\n{3,}", "\n\n", text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(re.sub(r"\n{3,}", "\n\n", text[last:]))
+    return "".join(out)
 
 
 def _build_manpage_index(src_root: str) -> Dict[str, str]:
@@ -5440,10 +6263,17 @@ def _build_manpage_index(src_root: str) -> Dict[str, str]:
     rejects the noise files (`RELEASE-4.4`, version strings ending in
     a digit) that share the suffix shape.
 
-    On collisions (same `name(N)` in multiple paths — common in the
-    OpenSSL contrib tree), the tiebreaker is:
-      1. Prefer paths under `share/man/manN/` (the canonical source).
-      2. Otherwise, take the first one walked.
+    On collisions (same `name(N)` in multiple paths — ~110 keys in the
+    tree), the winner is the lowest `_manpage_rank`:
+      1. `share/man/manN/` (the canonical source);
+      2. any other FreeBSD-native path (`usr.bin/diff/diff.1`);
+      3. `secure/` (vendored-but-built OpenSSL/OpenSSH glue);
+      4. third-party `contrib/` / `crypto/` copies;
+    within a tier a copy under an examples/tests/doc directory loses, and
+    the lexically smallest path breaks what is left, so the result does
+    not depend on `os.walk` order. The old rule was "share/man, else first walked",
+    which linked diff(1) to `contrib/libdiff` and login(1) to heimdal
+    while the page FreeBSD actually installs sat in `usr.bin/`.
 
     Builds the index lazily and caches in `_MANPAGE_INDEX_CACHE` keyed
     by `src_root`. Only invalidated when the process restarts; safe
@@ -5467,17 +6297,41 @@ def _build_manpage_index(src_root: str) -> Dict[str, str]:
             full = os.path.join(dirpath, fn)
             relpath = os.path.relpath(full, src_root)
             existing = index.get(key)
-            if existing is None:
+            if (existing is None
+                    or _manpage_rank(relpath, section) <
+                    _manpage_rank(existing, section)):
                 index[key] = relpath
-                continue
-            # Collision — prefer canonical share/man/man<N>/ location.
-            canon_prefix = f"share/man/man{section[0]}/"
-            if relpath.startswith(canon_prefix) and not existing.startswith(canon_prefix):
-                index[key] = relpath
-            # Otherwise keep the existing one.
 
     _MANPAGE_INDEX_CACHE[src_root] = index
     return index
+
+
+# Top-level directories holding third-party sources. A man page found
+# there is the upstream copy; FreeBSD's own (often patched) page, when one
+# exists, lives elsewhere.
+_MANPAGE_VENDOR_TOPS = ("contrib", "crypto")
+
+
+def _manpage_rank(relpath: str, section: str) -> Tuple[int, int, str]:
+    """Sort key for competing man-page paths: lower wins (see
+    `_build_manpage_index`). The path itself is the final tie-break."""
+    parts = relpath.split("/")
+    if relpath.startswith(f"share/man/man{section[0]}/"):
+        tier = 0
+    elif parts[0] in _MANPAGE_VENDOR_TOPS or "contrib" in parts[:-1]:
+        tier = 3
+    elif parts[0] == "secure":
+        tier = 2
+    else:
+        tier = 1
+    # Within a tier, a copy under an examples/tests/doc directory loses to
+    # the working one: stand/forth/menu.4th over share/examples/bootforth/,
+    # heimdal's lib/krb5/*.3 over its doc/doxyout/ rendering.
+    copy = int(any(p in _MANPAGE_COPY_DIRS for p in parts[:-1]))
+    return (tier, copy, relpath)
+
+
+_MANPAGE_COPY_DIRS = frozenset({"examples", "tests", "doc", "doxyout"})
 
 
 # Per-process cache for `_build_manpage_index`. Keyed by SRC_ROOT
@@ -5532,7 +6386,7 @@ def _link_manpage_refs(
         fences.append(m.group(0))
         return f"\x00FENCE{len(fences) - 1}\x00"
 
-    masked = _FENCED_BLOCK_RE.sub(_stash_fence, content)
+    masked = _CODE_FENCE_SPAN_RE.sub(_stash_fence, content)
 
     # Build a set of (start, end) offsets inside markdown links
     # `[label](target)` — both the label region AND the target
@@ -5617,12 +6471,11 @@ _GLOSSARY_ENTRY_RE = re.compile(
 # make bad link anchors and bad regex targets.
 _GLOSSARY_TERM_OK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _/()+-]{1,40}$")
 
-# Own fence matcher, deliberately not shared. `_FENCED_BLOCK_RE` is defined
-# twice in this file (once near the man-page linker, once near the struct
-# verifier) and the later definition wins for every caller — the second one
-# requires a newline after the opening fence, so single-line ``` blocks are
-# not masked. That is a pre-existing bug in the man-ref linker, not one to
-# inherit here. This pattern masks both shapes.
+# Own fence matcher. When this was written `_FENCED_BLOCK_RE` was bound
+# twice in this file and the struct verifier's newline-requiring version
+# won for every caller, leaving single-line ``` blocks unmasked. The
+# man-ref linker now has its own `_CODE_FENCE_SPAN_RE` (same pattern as
+# this one); this pattern masks both shapes.
 _GLOSS_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 
 
@@ -5862,43 +6715,57 @@ def _link_glossary_first_use(
 def _extract_json(text: str) -> Optional[dict]:
     """Extract a JSON object from LLM output (may have prose around it).
 
-    Returns None on any parse failure — never raises. Two failure modes
-    we have actually observed:
+    Returns a dict or None — never raises, and never any other type. Three
+    failure modes we have actually observed:
       1. The text contains no JSON-looking block at all.
       2. The text contains a brace-balanced block, but the block has
          unescaped inner double quotes inside string values
          (e.g. `"completeness": "PASS: ... "background processing" ..."`)
          which break `json.loads`.
+      3. The text is valid JSON but not an object — e.g. a list, which is
+         what `_run_agent` serialises when smolagents' forced
+         `provide_final_answer` after max_steps hands back a non-dict. The
+         caller does `review_json.get(...)`, so anything but a dict crashed
+         the chapter.
     The caller (run_chapter) already has a parse-retry-once path for
     None, so returning None here turns a hard crash into a single
     benign retry. Raising would kill the whole chapter mid-loop and
     discard any in-progress draft — see FUTURE_IMPROVEMENTS.md
     "Reviewer emits JSON with unescaped inner quotes" for the
     post-mortem.
+
+    Candidates are decoded with `JSONDecoder.raw_decode` at every `{`, so
+    a stray brace in prose before the verdict ("the `{` in the code
+    sample...") no longer ends the search: the old depth counter latched
+    onto the first `{`, failed, and returned None. The first dict holding
+    a "criteria" key wins — that is the reviewer verdict — and otherwise
+    the first dict found, matching the old first-block behaviour.
     """
+    if not isinstance(text, str):
+        return None
     # Try the full text first
     try:
-        return json.loads(text.strip())
+        obj = json.loads(text.strip())
     except (json.JSONDecodeError, ValueError):
-        pass
+        obj = None
+    if isinstance(obj, dict):
+        return obj
 
-    # Try to find a JSON block
-    # Match { ... } with nested braces
-    depth = 0
-    start = None
-    for i, c in enumerate(text):
-        if c == '{':
-            if start is None:
-                start = i
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0 and start is not None:
-                try:
-                    return json.loads(text[start:i+1])
-                except (json.JSONDecodeError, ValueError):
-                    return None
-    return None
+    decoder = json.JSONDecoder()
+    first_dict: Optional[dict] = None
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            obj, _end = decoder.raw_decode(text, pos)
+        except (json.JSONDecodeError, ValueError):
+            obj = None
+        if isinstance(obj, dict):
+            if "criteria" in obj:
+                return obj
+            if first_dict is None:
+                first_dict = obj
+        pos = text.find("{", pos + 1)
+    return first_dict
 
 
 # ---------------------------------------------------------------------------
@@ -6444,14 +7311,25 @@ def _verify_file_paths(paths: List[str], src_root: str) -> List[str]:
     doesn't exist.
     """
     not_found = []
+    esc_root = glob.escape(src_root)
+
+    def _exists(base: str, rel: str) -> bool:
+        # A wildcard claim (`sys/amd64/amd64/*.c`, `sys/dev/*/if_*.c`)
+        # names a set of files; it is accurate when the set is non-empty.
+        # `os.path.exists` takes the `*` literally, so such claims used
+        # to fall through to the correction fallback and get "corrected"
+        # to an unrelated file. Only the claim is globbed -- the root is
+        # escaped -- so a plain path keeps its exact-existence test.
+        if glob.has_magic(rel):
+            return bool(glob.glob(os.path.join(glob.escape(base), rel)))
+        return os.path.exists(os.path.join(base, rel))
+
     for p in paths:
-        full = os.path.join(src_root, p)
-        if os.path.exists(full):
+        if _exists(src_root, p):
             continue
         # Paths written relative to /usr/src: "src/bin/cp" is "<src>/bin/cp".
         # Common in layout prose and not a hallucination.
-        if p.startswith('src/') and os.path.exists(
-                os.path.join(src_root, p[len('src/'):])):
+        if p.startswith('src/') and _exists(src_root, p[len('src/'):]):
             continue
         # Kernel-relative paths. Chapters about kernel subsystems write
         # include paths the way C does — `sys/proc.h` for <sys/proc.h>
@@ -6471,7 +7349,7 @@ def _verify_file_paths(paths: List[str], src_root: str) -> List[str]:
         # kernel-relative claims into false positives to catch one real
         # one. Better to miss that case than to spend the writer's
         # fact-fix budget rewriting accurate prose.
-        if any(os.path.exists(os.path.join(src_root, parent, p))
+        if any(_exists(os.path.join(src_root, parent), p)
                for parent in ('sys', 'sys/dev', 'include', 'lib',
                               'share', 'usr.bin', 'usr.sbin')):
             continue
@@ -6481,10 +7359,14 @@ def _verify_file_paths(paths: List[str], src_root: str) -> List[str]:
         # instead of reporting a real header as fabricated.
         if p.startswith('machine/'):
             leaf = p[len('machine/'):]
-            if glob.glob(os.path.join(src_root, 'sys', '*', 'include', leaf)):
+            if glob.glob(os.path.join(esc_root, 'sys', '*', 'include', leaf)):
                 continue
-        # Try glob fallback
-        pattern = os.path.join(src_root, p.split('/')[0], '**', p.split('/')[-1])
+        # Try glob fallback. Every component taken from the claim is
+        # escaped: a wildcard that matched nothing above must not be
+        # re-expanded here into a tree-wide search whose first hit is
+        # offered as the "correction".
+        pattern = os.path.join(esc_root, glob.escape(p.split('/')[0]), '**',
+                               glob.escape(p.split('/')[-1]))
         matches = list(glob.glob(pattern, recursive=True))
         # Filter to candidates that actually exist on disk. Glob already
         # returns existing entries, but be defensive against symlinks or
@@ -6552,6 +7434,24 @@ _VERIFY_CHUNK_SIZE = 30
 _GREP_CORPUS_CACHE: Dict[str, str] = {}
 
 
+def _decode_grep_output(raw: bytes) -> str:
+    """Decode captured grep stdout AFTER the byte-count cap test.
+
+    The cap is enforced by `head -c`, which counts bytes. Comparing it
+    against `len()` of a decoded str under-counts by one per extra byte
+    of every multibyte UTF-8 sequence, and by one per `\\r\\n` (text
+    mode folds it to `\\n`), so a stream cut exactly at the cap read as
+    a few bytes short and the truncation went undetected. So both grep
+    readers capture bytes, test the length, and only then decode.
+    `errors='replace'` keeps the stray Latin-1 bytes in old driver
+    comments from raising mid-pipeline (ch14, see `_batched_grep_present`).
+    Universal-newline folding is kept so stage-3 `$` anchors behave as
+    they did under `text=True`.
+    """
+    text = raw.decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _cached_grep_corpus(cache_key: str, cmd: str,
                         output_cap: int = _GREP_OUTPUT_CAP_BYTES
                         ) -> Optional[str]:
@@ -6570,9 +7470,11 @@ def _cached_grep_corpus(cache_key: str, cmd: str,
     if cache_key in _GREP_CORPUS_CACHE:
         return _GREP_CORPUS_CACHE[cache_key]
     try:
+        # Capture BYTES, not text: `head -c` counts bytes, and the cap
+        # test below must too. See `_decode_grep_output`.
         result = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True,
-            errors='replace', timeout=_GREP_TIMEOUT_SEC,
+            cmd, shell=True, capture_output=True,
+            timeout=_GREP_TIMEOUT_SEC,
         )
     except subprocess.TimeoutExpired:
         print(f"  ⚠ fact-check grep timed out after {_GREP_TIMEOUT_SEC}s "
@@ -6587,8 +7489,9 @@ def _cached_grep_corpus(cache_key: str, cmd: str,
               f"({len(result.stdout)} B, {cache_key}) — "
               f"treating candidates as unverified")
         return None
-    _GREP_CORPUS_CACHE[cache_key] = result.stdout
-    return result.stdout
+    output = _decode_grep_output(result.stdout)
+    _GREP_CORPUS_CACHE[cache_key] = output
+    return output
 
 
 def _batched_grep_present(symbols: List[str], pattern_template: str,
@@ -6654,9 +7557,11 @@ def _batched_grep_present(symbols: List[str], pattern_template: str,
         # hit this on 2026-04-30 — one bad byte killed an hour of work.
         # The same policy is applied to every other grep-over-tree
         # subprocess.run() in this file for the same reason.
+        # Captured as bytes and decoded by `_decode_grep_output` only
+        # after the byte-count cap test below.
         result = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True,
-            errors='replace', timeout=_GREP_TIMEOUT_SEC,
+            cmd, shell=True, capture_output=True,
+            timeout=_GREP_TIMEOUT_SEC,
         )
     except subprocess.TimeoutExpired:
         # Conservative (fail-closed) behaviour: treat a timeout as
@@ -6672,7 +7577,7 @@ def _batched_grep_present(symbols: List[str], pattern_template: str,
               f"treating {len(symbols)} symbol(s) as unverified")
         return None
 
-    output = result.stdout
+    raw = result.stdout
 
     # Truncation is fail-closed, exactly like a timeout. `head -c` cuts
     # mid-stream with no error, so a truncated read looks like a normal
@@ -6690,12 +7595,13 @@ def _batched_grep_present(symbols: List[str], pattern_template: str,
     # cause. Compare the writer-token cap, which has printed a warning
     # on `finish_reason: length` since 2026-05 for the same reason:
     # truncation is reported, not silent.
-    if len(output) >= _GREP_OUTPUT_CAP_BYTES:
+    if len(raw) >= _GREP_OUTPUT_CAP_BYTES:
         print(f"  ⚠ fact-check grep hit the output cap "
-              f"({len(output)} B, {len(symbols)} symbol(s)) — "
+              f"({len(raw)} B, {len(symbols)} symbol(s)) — "
               f"treating as unverified")
         return None
 
+    output = _decode_grep_output(raw)
     if not output:
         return set()
 
@@ -6967,7 +7873,21 @@ def _verify_functions(funcs: List[str], src_root: str,
         # `struct inpcb *foo(` — at least one identifier-token before
         # NAME. The grep stage filters call sites; this just confirms
         # we're seeing a defn-shape and not a struct-field reference.
-        r"(?:[A-Za-z_]\w*\s*\**\s+)+\*?\s*({alt})\s*\("
+        #
+        # Anchored at LINE START, with only blanks (no newline) between
+        # tokens. Unanchored, any English word before the name passed:
+        # `getpbuf`/`relpbuf` were removed from the tree and still
+        # verified off `* trigger a KASSERT in relpbuf().` and
+        # `* higher priority than getpbuf() to finish`. The anchor makes
+        # a comment line (first non-blank `*`, `/*`, `//`) unable to
+        # start a match; `[ \t]` instead of `\s` stops the token run
+        # from chaining across the unrelated lines that grep output
+        # concatenates. `#?` keeps `#define NAME(` macros (`PROC_LOCK`)
+        # verifying as before. The token group is atomic and bounded
+        # for the same backtracking reason as `_FUNC_SIG_RE`.
+        r"^[ \t]*#?[ \t]*"
+        r"(?>(?:[A-Za-z_]\w*+(?:[ \t]*+\*++)?[ \t]++(?!\()){{1,8}})"
+        r"\*?[ \t]*({alt})[ \t]*\("
         r"|"
         # K&R-style with name at column 0 — return type lives on the
         # previous line:
@@ -6987,9 +7907,14 @@ def _verify_functions(funcs: List[str], src_root: str,
     )
     # `shape_grep` keeps lines that look like a function signature.
     # Two alternatives:
-    #   1. `ID *? ID(` — covers `void malloc(` / `void *malloc(`-style
-    #      single-line defs and prevents call sites (`malloc(...)`)
-    #      from leaking through.
+    #   1. `ID ... ID(` at line start — covers `void malloc(` /
+    #      `void *malloc(`-style single-line defs and `#define NAME(`.
+    #      It used to be the unanchored `ID *\*? *ID\(`, whose
+    #      separators can all be empty, so it matched any `name(` --
+    #      call sites and comment lines included. Anchoring it to a line
+    #      that starts with an identifier mirrors stage 3 above and
+    #      keeps comment lines out of the output cap. Literal tabs:
+    #      BSD `grep -E` brackets do not read `\t`.
     #   2. `^ID(` — covers K&R-style defs where the name sits at
     #      column 0 because the return type is on the previous line.
     #      Without this, `tcp_newtcpcb(struct inpcb *, ...)` lines are
@@ -6998,7 +7923,8 @@ def _verify_functions(funcs: List[str], src_root: str,
         "func", funcs, src_root,
         pattern_template=pattern,
         shape_grep=(
-            r"[A-Za-z_][A-Za-z0-9_]* *\*? *[A-Za-z_][A-Za-z0-9_]*\("
+            "^[ 	]*#?[ 	]*[A-Za-z_][A-Za-z0-9_ 	*]*[ 	*]"
+            r"[A-Za-z_][A-Za-z0-9_]*[ 	]*\("
             r"|^[A-Za-z_][A-Za-z0-9_]*\("
             # 3. Function-pointer struct members. A kmethod like
             #    `pgo_getpages()` or `sv_fetch_syscall_args()` is a real
@@ -7019,8 +7945,8 @@ def _verify_functions(funcs: List[str], src_root: str,
 
 # --- Kernel-config options -------------------------------------------------
 #
-# Writers occasionally invent kernel-config options like `VERBOSE_SYSINIT`
-# that look plausible but don't exist. Real options live in `sys/conf/options`
+# Writers occasionally invent kernel-config options that look plausible
+# but don't exist. Real options live in `sys/conf/options`
 # and per-arch `sys/conf/options.<arch>` files, plus `sys/conf/NOTES` (which
 # documents `option FOO`). We extract candidate names from the draft and
 # grep those files; anything not found is reported back to the writer.
@@ -7150,10 +8076,17 @@ def _verify_kernel_options(options: List[str], src_root: str) -> List[str]:
     # keeps the grep cheap; we widen the match set to all options here so
     # the cache key is stable across revision rounds that check different
     # subsets.
+    #
+    # The line filter's floor must not be stricter than the extractor's:
+    # `_KERNEL_OPTION_RE` admits names of >= 2 chars (see the comment
+    # above it), but this used to keep only lines with a >= 4-char token,
+    # so the lines declaring ALQ, DDB, GDB, XDR and KTR in sys/conf/options
+    # were dropped and those real options came back "missing". The corpus
+    # grows 70 KB -> 87 KB, well under the cap.
     cmd = (
         f"grep -rh "
         f"--include='options' --include='options.*' --include='NOTES' "
-        f"-E '[A-Z][A-Z0-9_]{{3,}}' {shlex.quote(sys_conf)}/ 2>/dev/null | "
+        f"-E '[A-Z][A-Z0-9_]{{1,}}' {shlex.quote(sys_conf)}/ 2>/dev/null | "
         f"head -c {_GREP_OUTPUT_CAP_SMALL_BYTES}"
     )
     output = _cached_grep_corpus(
@@ -7191,12 +8124,25 @@ def _extract_dtrace_probes(text: str) -> List[Tuple[str, str]]:
     })
 
 
+# Providers whose probes are NOT declared with `SDT_PROBE_DEFINE*`, so the
+# SDT corpus cannot say anything about them: `fbt` and `kinst` probes are
+# generated from kernel function symbols / instruction offsets, `syscall`
+# from the syscall table, `profile` (`profile-997`, `tick-1s`) from the
+# probe name itself, and `pid<N>` is a userland provider. Before this
+# list every such probe was reported hallucinated, however correct.
+_DTRACE_NON_SDT_PROVIDER_RE = re.compile(r"(?:fbt|kinst|syscall|profile|pid\d*)")
+
+
 def _verify_dtrace_probes(probes: List[Tuple[str, str]],
                           src_root: str) -> List[str]:
     """Grep for SDT_PROBE_DEFINE* macros matching each (provider, name) tuple.
 
     Returns a list of "provider:::name" strings that were not found.
+    Probes of non-SDT providers (`_DTRACE_NON_SDT_PROVIDER_RE`) are not
+    checked.
     """
+    probes = [(p, n) for p, n in probes
+              if not _DTRACE_NON_SDT_PROVIDER_RE.fullmatch(p)]
     if not probes:
         return []
     sys_root = os.path.join(src_root, "sys")
@@ -7204,12 +8150,18 @@ def _verify_dtrace_probes(probes: List[Tuple[str, str]],
         return []
     # Pull all SDT_PROBE_DEFINE* lines from sys/. The grep is cheap because
     # the macro is rare. The 1 MB cap is generous; the FreeBSD tree has a
-    # few hundred SDT probes total. The corpus is identical regardless of
-    # which probes we check, so cache it once per run rather than grepping
-    # all of sys/ on every revision round.
+    # few hundred SDT probes total (~29 KB of lines). The corpus is
+    # identical regardless of which probes we check, so cache it once per
+    # run rather than grepping all of sys/ on every revision round.
+    #
+    # A fixed-string grep, not `SDT_PROBE_DEFINE[0-9]?\b`: that missed
+    # every `SDT_PROBE_DEFINEn_XLATE` (50 in the tree -- `tcp:::send`,
+    # `ip:::send`, `udp:::receive`, `tcp:::state-change`), so the
+    # canonical network probes were all reported hallucinated. The
+    # Python pattern below does the shape check.
     cmd = (
-        f"grep -rhE --include='*.c' --include='*.h' "
-        f"'SDT_PROBE_DEFINE[0-9]?\\b' {shlex.quote(sys_root)}/ 2>/dev/null | "
+        f"grep -rhF --include='*.c' --include='*.h' "
+        f"'SDT_PROBE_DEFINE' {shlex.quote(sys_root)}/ 2>/dev/null | "
         f"head -c {_GREP_OUTPUT_CAP_BYTES}"
     )
     output = _cached_grep_corpus(f"sdtprobe::{sys_root}", cmd)
@@ -7218,10 +8170,20 @@ def _verify_dtrace_probes(probes: List[Tuple[str, str]],
         return [f"{p}:::{n}" for p, n in probes]
     not_found = []
     for provider, name in probes:
-        # Match `SDT_PROBE_DEFINE…(provider, anything, anything, name`
+        # D spells `-` where C spells `__`: `proc:::exec-success` is
+        # `SDT_PROBE_DEFINE1(proc, , , exec__success, ...)`. The C name
+        # must be an identifier, so the hyphenated form never occurs.
+        c_name = name.replace("-", "__")
+        # Match the probe name BY POSITION -- the fourth macro argument,
+        # after provider, module and function. Matching it anywhere in
+        # the parens let `vfs:::namei` pass on the MODULE field of
+        # `SDT_PROBE_DEFINE4(vfs, namei, lookup, entry, ...)`. The
+        # lookbehind keeps `LIN_SDT_PROBE_DEFINE*` (provider implied,
+        # arguments shifted by one) from being read as provider-first.
         pat = (
-            rf'SDT_PROBE_DEFINE\d?\s*\(\s*{re.escape(provider)}\s*,'
-            rf'[^)]*?\b{re.escape(name)}\b'
+            rf'(?<!\w)SDT_PROBE_DEFINE\d*(?:_XLATE)?\s*\('
+            rf'\s*{re.escape(provider)}\s*,[^,()]*,[^,()]*,'
+            rf'\s*{re.escape(c_name)}\s*[,)]'
         )
         if not re.search(pat, output):
             not_found.append(f"{provider}:::{name}")
@@ -7341,6 +8303,9 @@ _NOT_SYSCTL_LEAF_SUFFIXES = frozenset({
 # Per-OID availability cache (True=real, False=not found). Separate from the
 # grep `_FACT_CHECK_CACHE` because the backend and key space are different.
 _SYSCTL_GRAPH_CACHE: Dict[str, bool] = {}
+# Set after the first failed graph lookup is logged; see
+# `_verify_sysctls_via_graph`.
+_SYSCTL_GRAPH_LOOKUP_WARNED = False
 
 
 def _extract_sysctls(text: str) -> List[str]:
@@ -7414,8 +8379,10 @@ def _verify_sysctls_via_graph(oids: List[str]) -> List[str]:
     No-op (returns []) when the graph backend is unavailable — the "graph
     optional" contract. OIDs whose lookup errors out (None) are treated as
     present, never flagged: we only report an OID as suspect when the graph
-    positively returns zero matches. Results are cached per OID.
+    positively returns zero matches. Real verdicts are cached per OID; a
+    failed lookup is not (see below).
     """
+    global _SYSCTL_GRAPH_LOOKUP_WARNED
     if not oids or not _sysctl_graph_available():
         return []
     missing = []
@@ -7423,9 +8390,22 @@ def _verify_sysctls_via_graph(oids: List[str]) -> List[str]:
         cached = _SYSCTL_GRAPH_CACHE.get(oid)
         if cached is None:
             exists = _sysctl_exists_in_graph(oid)
-            # None (lookup failed) -> treat as present so a flaky backend
-            # never manufactures a "hallucinated sysctl" finding.
-            cached = True if exists is None else exists
+            if exists is None:
+                # Lookup failed -> treat as present this round so a flaky
+                # backend never manufactures a "hallucinated sysctl"
+                # finding. But do NOT cache it: caching True turned one
+                # transient failure into a silent pass for the rest of
+                # the run, unlike the grep verifiers, which never cache a
+                # timeout or cap hit. Say so once, so a run whose sysctl
+                # check verified nothing is visible in the log.
+                if not _SYSCTL_GRAPH_LOOKUP_WARNED:
+                    _SYSCTL_GRAPH_LOOKUP_WARNED = True
+                    print(f"  [fact-check] sysctl graph lookup failed "
+                          f"({oid}) — treating as unverified, not "
+                          f"missing; further failures this run are "
+                          f"not logged")
+                continue
+            cached = exists
             _SYSCTL_GRAPH_CACHE[oid] = cached
         if not cached:
             missing.append(oid)
@@ -7882,14 +8862,48 @@ def _extract_unexpanded_acronyms(text: str) -> List[str]:
 # multiple struct definitions in one block.
 _FENCED_BLOCK_RE = re.compile(r"```[a-zA-Z]*\n(.*?)```", re.DOTALL)
 
-# Within a code block, find one `struct NAME { ... };` definition.
-# Use a non-greedy body match — code blocks may contain multiple structs,
-# and nested braces are handled at the parse step (we strip nested
-# `{...}` regions before tokenizing fields).
-_STRUCT_DEF_RE = re.compile(
-    r"struct\s+([a-zA-Z_]\w*)\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}",
-    re.DOTALL,
-)
+# Within a code block, find the opening of a `struct NAME { ... };`
+# definition; `_iter_struct_defs` brace-balances from there. The body
+# used to be matched by the regex itself, which handled ONE nesting
+# level only: a fabricated body holding `union { struct { ... } in; } u;`
+# did not match at all, so the most elaborate inventions -- exactly the
+# ones worth checking -- were never extracted. Nested braces inside the
+# body are handled at the parse step (`_parse_struct_fields`).
+_STRUCT_DEF_RE = re.compile(r"struct\s+([a-zA-Z_]\w*)\s*\{")
+
+
+def _find_balanced_brace(s: str, open_idx: int) -> int:
+    """Index of the `}` closing the `{` at `open_idx`, or -1."""
+    depth = 0
+    for i in range(open_idx, len(s)):
+        if s[i] == "{":
+            depth += 1
+        elif s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _iter_struct_defs(text: str):
+    """Yield `(name, body)` for each `struct NAME { ... }` in `text`.
+
+    Non-overlapping, like `finditer`: a struct nested inside a body
+    already yielded is part of that body, not a separate claim. An
+    unbalanced opening (block cut off mid-body) is skipped.
+    """
+    pos = 0
+    while True:
+        m = _STRUCT_DEF_RE.search(text, pos)
+        if not m:
+            return
+        open_idx = m.end() - 1
+        close_idx = _find_balanced_brace(text, open_idx)
+        if close_idx < 0:
+            pos = m.end()
+            continue
+        yield m.group(1), text[open_idx + 1:close_idx]
+        pos = close_idx + 1
 
 
 def _strip_c_comments(text: str) -> str:
@@ -7932,17 +8946,6 @@ def _parse_struct_fields(body: str) -> List[str]:
     # (anonymous, immediately terminated). Recursion depth is bounded
     # by the brace-balancer's text-shrink invariant: each match removes
     # at least the keyword + braces.
-    def _find_balanced_brace(s: str, open_idx: int) -> int:
-        depth = 0
-        for i in range(open_idx, len(s)):
-            if s[i] == "{":
-                depth += 1
-            elif s[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    return i
-        return -1
-
     anon_re = re.compile(r"\b(?:union|struct)\s*\{")
     while True:
         m = anon_re.search(text)
@@ -8034,9 +9037,7 @@ def _extract_struct_bodies(
     claims: List[Tuple[str, List[str], str]] = []
     seen: set = set()
     for block in _FENCED_BLOCK_RE.finditer(text):
-        for m in _STRUCT_DEF_RE.finditer(block.group(1)):
-            name = m.group(1)
-            body = m.group(2)
+        for name, body in _iter_struct_defs(block.group(1)):
             # An empty body or a body whose only content is `...`
             # placeholder is the writer eliding fields, not claiming
             # any — skip.
@@ -8083,10 +9084,56 @@ def _extract_struct_bodies(
 #   1. `RETTY *? NAME(args)` — single-line return type form.
 #   2. `^NAME(args)` — K&R column-0 form with return type on previous
 #      line. We accept it but cannot easily attribute a return type.
-# `[^{;]*?` for the arg list lets it span lines (DOTALL).
+# The arg list may span lines but contains no `{` or `;`.
+#
+# Three parts of this regex were each a hang, and all three are fixed
+# the way `_FENCED_FUNC_DEF_RE` was (see the comment there):
+#
+#   1. The type-token group is ATOMIC and BOUNDED. The original
+#      `(?:[A-Za-z_]\w*\s*\**\s+)+` is the exact construct behind the
+#      6.8 h ch3 hang: every whitespace run can be split between `\s*`
+#      and `\s+` many ways, so a failed match retries the product of
+#      them. A 3-row space-aligned ```text table took ~14 s, 4 rows
+#      >180 s. Atomicity alone is not enough: each token must also be
+#      unambiguous on its own (`ws* stars+` optional, then possessive
+#      `ws++`), or a 100-space alignment run inside ONE token still costs
+#      O(k^3) -- `sys/dev/qlnx/qlnxe/reg_addr.h` (16.8 MB of aligned
+#      `#define`s) took 370 s with an atomic but ambiguous token, 2 s now.
+#      `(?!\()` stops a token from swallowing the function name when it
+#      is followed by whitespace (`foo (void)`), which the atomic group
+#      could never give back. `(?<!\w)` stops a retry from starting
+#      mid-identifier, which can only re-fail. Together these keep the
+#      match set identical to the old backtracking form (2137-file
+#      sample of `sys/`: identical except two `if` hits, which
+#      `_FUNC_SIG_KEYWORDS` drops anyway).
+#   2. The arg list is paren-BALANCED (three levels, enough for a
+#      function-pointer parameter) and possessive, not the lazy
+#      `[^{;]*?`. The lazy form scanned to the next `{`/`;` from every
+#      `name(` and re-tried the suffix at each `)`: quadratic, and
+#      `_real_function_signature` runs this over whole files.
+#      `sys/dev/cxgb/common/cxgb_regs.h` (258 KB of macros, no `;` or
+#      `{`) took >9 min; it now takes ~0.03 s. The lazy form also matched
+#      garbage across parens -- `TORT (INCLUDING ...) ... foo(...) {`
+#      out of a license comment -- which swallowed the real definition
+#      after it; on a 300-file sample of `sys/` the balanced form lost
+#      only such comment/macro garbage and gained ~170 real definitions.
+#   3. Attribute arguments (`__attribute__((format(printf, 1, 2)))`) are
+#      balanced the same way, since the lazy arg list no longer papers
+#      over them, and the attribute word is atomic so `__a__b__c` cannot
+#      be re-split.
+#
+# Do not "fix" any of this with a length bound -- see `_FUNC_DECL_RE`.
+_FSIG_ARGS = r"[^(){};]*+"
+_FSIG_ARGS = r"(?:[^(){};]|\(" + _FSIG_ARGS + r"\))*+"
+_FSIG_ARGS = r"(?:[^(){};]|\(" + _FSIG_ARGS + r"\))*+"
+_FSIG_ATTR = r"[^()]*+"
+_FSIG_ATTR = r"(?:[^()]|\(" + _FSIG_ATTR + r"\))*+"
+_FSIG_ATTR = r"(?:[^()]|\(" + _FSIG_ATTR + r"\))*+"
 _FUNC_SIG_RE = re.compile(
-    r"(?:[A-Za-z_]\w*\s*\**\s+)+\*?\s*([A-Za-z_]\w*)\s*"
-    r"\(([^{;]*?)\)\s*(?:__\w+(?:\s*\([^)]*\))?\s*)*\{",
+    r"(?<!\w)(?>(?:[A-Za-z_]\w*+(?:\s*+\*++)?\s++(?!\()){1,8})"
+    r"\*?\s*([A-Za-z_]\w*)\s*"
+    r"\((" + _FSIG_ARGS + r")\)"
+    r"\s*(?:(?>__\w+)(?:\s*\(" + _FSIG_ATTR + r"\))?\s*)*\{",
     re.MULTILINE | re.DOTALL,
 )
 
@@ -8121,10 +9168,13 @@ def _count_c_args(arglist: str) -> Optional[int]:
     s = _strip_c_comments(arglist).strip()
     if not s:
         return 0
-    # `(void)` is the C idiom for "explicitly no arguments." Tolerate
-    # whitespace and a trailing `*` or `const` (writers sometimes write
-    # `(const void)` paraphrasing — the intent is still zero args).
-    if re.fullmatch(r"(?:const\s+)?void\s*\**", s):
+    # `(void)` is the C idiom for "explicitly no arguments." Tolerate a
+    # leading `const` (writers sometimes write `(const void)`
+    # paraphrasing — the intent is still zero args). A `*` is NOT
+    # tolerated: `(void *)` is one unnamed pointer argument, and
+    # reading it as zero manufactured an arity mismatch against every
+    # real `foo(void *arg)` definition.
+    if re.fullmatch(r"(?:const\s+)?void", s):
         return 0
     # K&R smell test: arg list contains only identifiers + commas
     # (no `*`, no whitespace-separated type tokens). E.g. `(td, args)`.
@@ -8384,6 +9434,14 @@ def _real_struct_fields(struct_name: str, src_root: str,
         }
     except subprocess.TimeoutExpired:
         pass
+    # The loose grep above is fixed-string with a literal SPACE, so it
+    # never finds `struct<TAB>NAME`: a tab-defined struct whose file never
+    # spells it with a space (`ether_arp`, `ip_timestamp`, `ng_msghdr`)
+    # had its defining file missing from `candidates`, and came back
+    # "verification unavailable". `def_files` already matches any
+    # whitespace, so a defining file it found is a candidate whatever
+    # the loose grep said.
+    candidates = sorted(set(candidates) | def_files)
 
     # Sort candidates by likelihood of being the canonical definition.
     # The `sys/sys/` and `sys/<arch>/include/` directories hold the
@@ -8423,15 +9481,9 @@ def _real_struct_fields(struct_name: str, src_root: str,
             content,
         ):
             open_idx = m.end() - 1
-            depth = 0
-            for i in range(open_idx, len(content)):
-                c = content[i]
-                if c == "{":
-                    depth += 1
-                elif c == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return content[open_idx + 1:i]
+            close_idx = _find_balanced_brace(content, open_idx)
+            if close_idx >= 0:
+                return content[open_idx + 1:close_idx]
             # Unbalanced — try the next match.
         return None
 
@@ -9469,6 +10521,19 @@ def _build_ancestor_chain(current_file: str,
     return out
 
 
+def _file_stamp(path: str) -> Optional[tuple]:
+    """(mtime_ns, size, inode) of `path`, or None if it does not exist.
+
+    The inode is what catches `_atomic_write`: it renames a new file into
+    place, so even a same-size rewrite within one mtime tick changes it.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def build_navigation(chapters: List[dict]) -> dict:
     """Build navigation links across all READMEs and a master index.
 
@@ -9484,12 +10549,26 @@ def build_navigation(chapters: List[dict]) -> dict:
         title_map[title] = output_file
         rel_map[output_file] = ch
 
+    # Link only to chapters whose README exists. chapters.yaml lists a
+    # chapter before its first generation, and linking it anyway ships a
+    # dead link in every related chapter's sidebar and See Also.
+    # `title_map` stays complete: _add_see_also_links needs every chapter
+    # path to strip links it inserted on earlier runs.
+    existing_files = {
+        f for f in title_map.values()
+        if os.path.exists(os.path.join(SRC_ROOT, f))
+    }
+
     # Derive the title -> related-titles map from chapters.yaml
     # (`related:` per chapter, or family-mates as fallback). Single
     # source of truth — see _build_chapter_rels.
     chapter_rels = _build_chapter_rels(chapters)
 
     updated = {}
+    # (mtime_ns, size, inode) of each README when it was read. A runner on
+    # the other endpoint can finish a chapter while this one rebuilds nav;
+    # writing our copy back would silently revert that chapter.
+    read_stamps: Dict[str, Optional[tuple]] = {}
 
     # Pre-pass: collect every term defined in any chapter's Glossary, so
     # the first-use linker can point a term at whichever chapter actually
@@ -9526,6 +10605,7 @@ def build_navigation(chapters: List[dict]) -> dict:
         if not os.path.exists(output_path):
             continue
 
+        read_stamps[output_file] = _file_stamp(output_path)
         with open(output_path) as f:
             content = f.read()
 
@@ -9541,12 +10621,12 @@ def build_navigation(chapters: List[dict]) -> dict:
             other.get("output_file", "README.md"): other["title"]
             for other in chapters
         }
-        all_files: set[str] = set(file_to_title.keys())
+        all_files: set[str] = existing_files
 
         for other in chapters:
             other_title = other["title"]
             other_file = other.get("output_file", "README.md")
-            if other_file == output_file:
+            if other_file == output_file or other_file not in existing_files:
                 continue
             # Calculate the relative link from the current README's
             # directory to the other README. The earlier hand-rolled
@@ -9611,7 +10691,8 @@ def build_navigation(chapters: List[dict]) -> dict:
 
         # Update "See Also" section with cross-links
         content = _add_see_also_links(
-            content, title, title_map, output_file, chapter_rels
+            content, title, title_map, output_file, chapter_rels,
+            existing_files=existing_files,
         )
 
         # Repair broken cross-chapter `.md` links. Catches legacy stale
@@ -9682,8 +10763,17 @@ def build_navigation(chapters: List[dict]) -> dict:
 
     # Write updated files
     written = 0
-    for output_file, content in updated.items():
+    for output_file, content in list(updated.items()):
         output_path = os.path.join(SRC_ROOT, output_file)
+        if _file_stamp(output_path) != read_stamps.get(output_file):
+            # Rewritten since we read it (another runner finished it). Its
+            # own phase 4 links it; ours would overwrite its new body.
+            print(
+                f"  [navigation] {output_file} changed during the rebuild; "
+                f"left as is"
+            )
+            del updated[output_file]
+            continue
         _atomic_write(output_path, content)
         written += 1
 
@@ -9718,83 +10808,76 @@ def build_navigation(chapters: List[dict]) -> dict:
 
 
 def _add_see_also_links(content: str, title: str, title_map: dict,
-                        current_file: str, chapter_rels: dict) -> str:
+                        current_file: str, chapter_rels: dict,
+                        existing_files: Optional[set] = None) -> str:
     """Add cross-links to the See Also section of a README.
 
-    Idempotent: any list-item line in the See Also section whose link
-    target points at a known chapter README (i.e. matches a value in
-    `title_map`) is treated as auto-generated and stripped before fresh
-    links are inserted. The writer's own See Also content uses different
-    relative paths (e.g. `vm/README.md` from inside `sys/`) and is left
-    alone. Without this, every nav rebuild prepended another copy and
-    READMEs accumulated dozens of duplicate link blocks
-    (sys/vm/README_bcache.md hit 14 copies on 2026-04-30).
+    `existing_files`, when given, limits the fresh links to chapters
+    whose README exists; stripping still uses all of `title_map`.
+
+    Idempotent: a See Also line is treated as auto-generated, and
+    stripped before fresh links are inserted, only when it is exactly the
+    bare `- [Title](path)` this function emits: `path` resolves to a known
+    chapter README (any depth, see below) AND `Title` is that chapter's
+    title. Anything else is the writer's and is left alone, including a
+    link to a chapter that carries a description
+    (`- [Other](../README.md) — explains ...`). Without the strip, every
+    nav rebuild prepended another copy and READMEs accumulated dozens of
+    duplicate link blocks (sys/vm/README_bcache.md hit 14 copies on
+    2026-04-30). Running it twice is byte-identical.
     """
     related = chapter_rels.get(title, [])
 
-    # Find the See Also section
-    see_also_idx = content.find("\n## See Also\n")
-    if see_also_idx == -1:
-        see_also_idx = content.find("\n## See Also")
-    if see_also_idx == -1:
+    # Find the See Also section. Exact heading first; failing that, a
+    # heading that starts with it (`## See Also and Further Reading`).
+    m = re.search(r"(?m)^## See Also[ \t]*$", content)
+    if m is None:
+        m = re.search(r"(?m)^## See Also(?!\w)[^\n]*$", content)
+    if m is None:
         return content
 
     # ---- Strip any prior auto-generated list items in this section ----
-    # We treat a list-item as auto-generated if its link target resolves
-    # (when joined with this file's directory and normalized) to another
-    # chapter's README. This catches both correctly-built links from the
-    # current code AND legacy broken links from earlier versions that
-    # over-counted depth (e.g. `../../../sys/vm/README_bcache.md` from a
-    # file in `sys/kern/` — wrong path, but still recognizably aimed at
-    # a chapter README).
+    # The target is resolved against this file's directory and normalized,
+    # which catches both correctly-built links from the current code AND
+    # legacy broken links from earlier versions that over-counted depth
+    # (e.g. `../../../sys/vm/README_bcache.md` from a file in `sys/kern/`:
+    # wrong path, but still recognizably aimed at a chapter README).
     current_dir = os.path.dirname(current_file) or "."
-    chapter_files: set[str] = {
-        ch_file for ch_file in title_map.values() if ch_file != current_file
+    file_to_title = {
+        ch_file: ch_title for ch_title, ch_file in title_map.items()
+        if ch_file != current_file
     }
-    chapter_basenames: set[str] = {os.path.basename(f) for f in chapter_files}
 
-    # Section spans from after the header line to the next `## ` heading
-    # or end of file. Operate line-by-line within that span.
-    header_end = see_also_idx + len("\n## See Also")
-    # Skip to end of header line (handles "## See Also" with trailing
-    # whitespace or text on the same line).
-    nl_after_header = content.find("\n", header_end)
-    if nl_after_header == -1:
-        return content
-    body_start = nl_after_header + 1
+    # Section spans from after the full header line to the next `## `
+    # heading or end of file. Operate line-by-line within that span.
+    original = content
+    if m.end() == len(content):
+        content += "\n"
+    body_start = m.end() + 1
 
     # Find end of section (next top-level heading or EOF).
     next_h2 = re.search(r"(?m)^## ", content[body_start:])
     body_end = body_start + next_h2.start() if next_h2 else len(content)
 
     section_body = content[body_start:body_end]
-    auto_link_re = re.compile(r"^\s*-\s*\[[^\]]+\]\(([^)]+)\)")
+    auto_link_re = re.compile(
+        r"^[ \t]*-[ \t]+\[(?P<title>[^\]]+)\]\((?P<target>[^)\s]+)\)[ \t]*$"
+    )
     kept_lines = []
+    stripped = 0
     for line in section_body.split("\n"):
-        m = auto_link_re.match(line)
-        if m:
-            target = m.group(1).strip()
-            # Treat as auto-inserted if (a) basename matches a chapter
-            # README filename AND (b) the target's normalized form points
-            # at one of the known chapter files. Resolving `current_dir +
-            # target` and normalizing collapses both correct and
-            # over-deep relative paths to the same canonical form.
-            tgt_base = os.path.basename(target)
-            if tgt_base in chapter_basenames:
-                joined = os.path.normpath(os.path.join(current_dir, target))
-                # Strip any leading "../" left over from over-deep paths
-                # that climb above the repo root.
-                while joined.startswith("../"):
-                    joined = joined[3:]
-                if joined in chapter_files:
-                    continue  # drop a prior auto-inserted link (any depth)
+        lm = auto_link_re.match(line)
+        if lm:
+            joined = os.path.normpath(
+                os.path.join(current_dir, lm.group("target")))
+            # Strip any leading "../" left over from over-deep paths
+            # that climb above the repo root.
+            while joined.startswith("../"):
+                joined = joined[3:]
+            if file_to_title.get(joined) == lm.group("title"):
+                stripped += 1
+                continue  # drop a prior auto-inserted link (any depth)
         kept_lines.append(line)
-    # Collapse runs of >1 blank lines that the strip may have left behind.
-    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines))
-    content = content[:body_start] + cleaned + content[body_end:]
-
-    if not related:
-        return content
 
     # ---- Build fresh cross-links ----
     # Path is computed relative to the directory containing `current_file`,
@@ -9803,21 +10886,30 @@ def _add_see_also_links(content: str, title: str, title_map: dict,
     links = []
     for rel_title in related:
         rel_file = title_map.get(rel_title)
+        if existing_files is not None and rel_file not in existing_files:
+            continue
         if rel_file and rel_file != current_file:
             rel_path = os.path.relpath(rel_file, start=current_dir)
             links.append(f"[{rel_title}]({rel_path})")
 
-    if not links:
-        return content
+    if not links and not stripped:
+        return original
 
-    # Insert links after the See Also header. The find() above looked for
-    # "\n## See Also" (note the leading newline), so the matched span is
-    # 12 chars long, not 11. Using len("## See Also") here would land the
-    # insertion *inside* the heading — splitting "Also" into "Als" + "o"
-    # in the rendered README.
-    insert_pos = see_also_idx + len("\n## See Also")
-    link_text = "\n" + "\n".join(f"- {l}" for l in links) + "\n"
-    return content[:insert_pos] + link_text + content[insert_pos:]
+    # Rebuild the section as: links, one blank line, the writer's content.
+    # Leading blank lines are dropped and runs of them collapsed, so the
+    # separator never accumulates across runs; a blank line is kept before
+    # the next heading. The links go after the WHOLE header line: inserting
+    # at a fixed offset into the heading split `## See Also and Further
+    # Reading` in two.
+    rest = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).lstrip("\n")
+    if not rest and body_end < len(content):
+        rest = "\n"
+    if links:
+        block = "\n".join(f"- {l}" for l in links) + "\n"
+        if rest.strip():
+            block += "\n"
+        rest = block + rest
+    return content[:body_start] + rest + content[body_end:]
 
 
 # ---------------------------------------------------------------------------
@@ -9892,31 +10984,16 @@ def _extract_overview(content: str, max_chars: int = 300) -> str:
 
 
 def _extract_glossary_terms(content: str) -> List[str]:
-    """Extract key FreeBSD-specific terms from a README."""
-    terms = set()
-    # C structs: "struct foo"
-    for m in re.finditer(r'\bstruct\s+([a-zA-Z_]\w*)\b', content):
-        name = m.group(1)
-        if name not in ('struct', 'structs', 'structname'):
-            terms.add(name)
-    # FreeBSD-specific identifiers (common kernel terms)
-    known_terms = [
-        'vm_map', 'vm_page', 'vnode', 'pmap', 'proc', 'thread', 'sched',
-        'buf', 'bufobj', 'filedesc', 'kerneldesc', 'sysent', 'ucred',
-        'label', 'mount', 'namecache', 'bufcache', 'uma_zone', 'vm_domain',
-        'vm_object', 'vm_pageq', 'vm_zone', 'vmmeter', 'pcb', 'td', 'mdcpu',
-        'cpu_info', 'scheddom', 'runq', 'pri', 'tdq', 'pcb', 'mdglobal',
-        'intr_event', 'intr_handle', 'callout', 'sx', 'mtx', 'rwlock',
-        'lockmgr', 'sbuf', 'uma', 'zone', 'taskqueue', 'task', 'workqueue',
-        'vnet', 'domainset', 'blist', 'bqueue', 'bioq', 'bufqueue',
-        'fifofs', 'sockbuf', 'sockbuf', 'socket', 'domain', 'protosw',
-        'ifnet', 'ifqueue', 'ifaddr', 'rtentry', 'rtsock', 'rt_metrics',
-        'in_ifaddr', 'in_multi', 'mbuf', 'pkthdr', 'sk_buff',
-    ]
-    for term in known_terms:
-        if re.search(r'\b' + re.escape(term) + r'\b', content):
-            terms.add(term)
-    return sorted(terms)
+    """Terms the chapter defines in its own Glossary section.
+
+    Built on `_parse_glossary_entries`, the parser the first-use linker
+    uses, so the index lists exactly what a chapter defines. The previous
+    heuristic took the word after any prose "struct" plus a fixed word
+    list, and indexed English: "struct and", "struct in", "struct is",
+    list words like `domain`, `task` and `zone` wherever they appeared,
+    and the Linux `sk_buff`.
+    """
+    return sorted(_parse_glossary_entries(content))
 
 
 def build_chapter_index(chapters: List[dict], src_root: str,
@@ -9924,8 +11001,16 @@ def build_chapter_index(chapters: List[dict], src_root: str,
     """Build CHAPTER_INDEX.md with TOC, cross-references, and glossary.
 
     output_dir — where to write (typically SCRIPT_DIR, the project root)
+
+    The chapters live under `src_root`, not next to the index, so every
+    link is relative to `output_dir`. Writing bare `output_file` paths
+    resolved them against the repo and broke every link in the file.
     """
     print("  reading generated READMEs for index content ...")
+
+    def _link_path(output_file: str) -> str:
+        return os.path.relpath(os.path.join(src_root, output_file),
+                               start=output_dir)
 
     # Collect per-chapter data
     chapter_data = []
@@ -9982,11 +11067,14 @@ def build_chapter_index(chapters: List[dict], src_root: str,
         output_file = cd['output_file']
         overview = cd['overview']
 
-        if overview:
-            lines.append(f"{i}. **[{title}]({output_file})**")
-            lines.append(f"   {overview}")
+        # None = README missing; "" = it exists but has no Quick Summary,
+        # which must still be linked rather than reported as missing.
+        if overview is not None:
+            lines.append(f"{i}. **[{title}]({_link_path(output_file)})**")
+            if overview:
+                lines.append(f"   {overview}")
         else:
-            lines.append(f"{i}. [{title}]({output_file}) — not yet generated")
+            lines.append(f"{i}. {title} — not yet generated")
         lines.append("")
 
     lines.append("---")
@@ -10003,8 +11091,9 @@ def build_chapter_index(chapters: List[dict], src_root: str,
         for rel_title in related:
             # Find the output file for this related chapter
             for cd in chapter_data:
-                if cd['title'] == rel_title:
-                    rel_links.append(f"[{rel_title}]({cd['output_file']})")
+                if cd['title'] == rel_title and cd['overview'] is not None:
+                    rel_links.append(
+                        f"[{rel_title}]({_link_path(cd['output_file'])})")
                     break
             else:
                 rel_links.append(rel_title)
@@ -10014,8 +11103,8 @@ def build_chapter_index(chapters: List[dict], src_root: str,
     lines.append("")
     lines.append("## Glossary")
     lines.append("")
-    lines.append("Key FreeBSD-specific terms found across all chapters, with which")
-    lines.append("chapters discuss them:")
+    lines.append("Terms defined in each chapter's Glossary section, with the")
+    lines.append("chapters that define them:")
     lines.append("")
 
     # Sort glossary terms alphabetically
@@ -10026,7 +11115,9 @@ def build_chapter_index(chapters: List[dict], src_root: str,
             for ct in chapters_list:
                 for cd in chapter_data:
                     if cd['title'] == ct:
-                        ch_links.append(f"[{ct}]({cd['output_file']})")
+                        ch_links.append(
+                            f"[{ct}]({_link_path(cd['output_file'])}"
+                            f"#{_GLOSSARY_ANCHOR})")
                         break
                 else:
                     ch_links.append(ct)
@@ -10043,6 +11134,64 @@ def build_chapter_index(chapters: List[dict], src_root: str,
     print(f"  [index] wrote {index_path} ({len(all_glossary_terms)} terms, "
           f"{len(chapter_data)} chapters)")
     return index_path
+
+
+class _shared_lock:
+    """Exclusive flock(2) on INDEX_DIR/<name>.lock, held for a `with` block.
+
+    Two runners (one per endpoint) share SRC_ROOT and INDEX_DIR. Without
+    this, one can load a corpus or TF-IDF matrix the other is halfway
+    through rewriting, and one's navigation rewrite can race the other's.
+    Blocks until the lock is free, logging while it waits: a silent log
+    would trip the runner's idle watchdog and the hang detector. flock is
+    released by the kernel when the process dies, so a crashed runner
+    cannot wedge the other one.
+    """
+
+    _POLL_SEC = 1.0
+    _LOG_EVERY_SEC = 300.0
+
+    def __init__(self, name: str):
+        self.name = name
+        self.path = INDEX_DIR / f"{name}.lock"
+        self.fd = None
+
+    def __enter__(self):
+        import fcntl
+        INDEX_DIR.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        t0 = time.monotonic()
+        next_log = t0
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                now = time.monotonic()
+                if now >= next_log:
+                    print(f"  [lock] waiting for {self.path} (another "
+                          f"runner holds the {self.name} lock, "
+                          f"{now - t0:.0f}s so far) ...", flush=True)
+                    next_log = now + self._LOG_EVERY_SEC
+                beat(f"lock-wait:{self.name}")
+                time.sleep(self._POLL_SEC)
+            except BaseException:
+                os.close(self.fd)
+                self.fd = None
+                raise
+        if time.monotonic() - t0 >= self._POLL_SEC:
+            print(f"  [lock] acquired {self.name} after "
+                  f"{time.monotonic() - t0:.0f}s", flush=True)
+        return self
+
+    def __exit__(self, *exc):
+        import fcntl
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+            self.fd = None
+        return False
 
 
 def main():
@@ -10096,6 +11245,25 @@ def main():
         print(f"       Set FREEBSD_SRC to point to your tree.")
         sys.exit(1)
 
+    # Navigation and the chapter index only read READMEs under SRC_ROOT:
+    # dispatch them before the corpus phases, which need BOOKS_DIR and can
+    # spend minutes rebuilding the TF-IDF matrix for nothing.
+    if args.nav_only:
+        chapters = load_chapters()
+        print(f"\n[Phase 4] Cross-README navigation links")
+        with _shared_lock("navigation"):
+            build_navigation(chapters)
+        print("Done (nav-only mode).")
+        return
+
+    if args.index:
+        chapters = load_chapters()
+        print(f"\n[Phase 5] Cross-chapter reference index")
+        with _shared_lock("navigation"):
+            build_chapter_index(chapters, SRC_ROOT, str(SCRIPT_DIR))
+        print("Done (chapter-index mode).")
+        return
+
     if not os.path.isdir(BOOKS_DIR):
         print(f"Error: Books directory not found at {BOOKS_DIR}")
         print(f"       Set BOOKS_DIR to point to your books.")
@@ -10109,32 +11277,22 @@ def main():
     print(f"  Index:   {INDEX_DIR}")
     print()
 
-    # Phase 1: Extract books and build index
-    print("[Phase 1] Book corpus extraction")
-    corpus_path = build_book_corpus(BOOKS_DIR, force=args.reindex)
+    # Held across all three phases: the corpus and the index on disk are
+    # shared with the runner on the other endpoint, and either phase may
+    # rewrite them. The index is fully loaded into memory before release.
+    with _shared_lock("corpus"):
+        # Phase 1: Extract books and build index
+        print("[Phase 1] Book corpus extraction")
+        corpus_path = build_book_corpus(BOOKS_DIR, force=args.reindex)
 
-    print("[Phase 1b] FreeBSD source documentation")
-    extract_freebsd_docs(SRC_ROOT, corpus_path)
-    print()
+        print("[Phase 1b] FreeBSD source documentation")
+        extract_freebsd_docs(SRC_ROOT, corpus_path)
+        print()
 
-    print("[Phase 2] TF-IDF index")
-    index = get_or_build_index(corpus_path, force=args.reindex)
+        print("[Phase 2] TF-IDF index")
+        index = get_or_build_index(corpus_path, force=args.reindex)
 
     if args.index_only:
-        print("Done (index-only mode).")
-        return
-
-    if args.nav_only:
-        chapters = load_chapters()
-        print(f"\n[Phase 4] Cross-README navigation links")
-        build_navigation(chapters)
-        print("Done (nav-only mode).")
-        return
-
-    if args.index:
-        chapters = load_chapters()
-        print(f"\n[Phase 5] Cross-chapter reference index")
-        build_chapter_index(chapters, SRC_ROOT, str(SCRIPT_DIR))
         print("Done (index-only mode).")
         return
 
@@ -10186,13 +11344,18 @@ def main():
     # `chapters` down to one. Otherwise build_navigation iterates over the
     # one filtered chapter and produces an empty "All chapters: ..." sidebar
     # (the for-other-in-chapters loop sees nothing but self and skips it).
+    #
+    # Both rewrite files the other endpoint's runner also rewrites, so they
+    # run under one lock; build_navigation additionally skips any README
+    # that changed after it read it (a chapter finished meanwhile).
     if ok > 0:
-        print(f"\n[Phase 4] Cross-README navigation links")
-        build_navigation(all_chapters)
+        with _shared_lock("navigation"):
+            print(f"\n[Phase 4] Cross-README navigation links")
+            build_navigation(all_chapters)
 
-        # Post-processing: cross-chapter reference index
-        print(f"\n[Phase 5] Cross-chapter reference index")
-        build_chapter_index(all_chapters, SRC_ROOT, str(SCRIPT_DIR))
+            # Post-processing: cross-chapter reference index
+            print(f"\n[Phase 5] Cross-chapter reference index")
+            build_chapter_index(all_chapters, SRC_ROOT, str(SCRIPT_DIR))
 
     print(f"\n{'=' * 60}")
     print(f"  Done: {ok}/{len(to_run)} chapters generated")

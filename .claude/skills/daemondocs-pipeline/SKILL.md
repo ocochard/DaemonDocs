@@ -63,13 +63,13 @@ read-vs-write collision in `run_chapter()`. When adding new chapters in
 `chapters.yaml`, check that `output_file` does not collide with any path in
 `source_files`, and does not match a real upstream file.
 
-### 4. Backup rename is deferred until just before atomic_write
+### 4. No backup rename before the write
 
 `run_chapter()` used to rename `output_path → .bak` up front, which broke any
 chapter where `output_file` overlapped a `source_files` entry (the writer
-couldn't read its own source). The rename is now deferred until immediately
-before `_atomic_write`. Keep that ordering — don't hoist it back to the top of
-the function.
+couldn't read its own source). The `.bak` step is gone: `_atomic_write`'s
+`os.replace` already leaves either the old file or the new one. Don't add a
+rename before it; that only reopens a window where the output is missing.
 
 ### 5. BSD `grep -E` chokes on nested alternations
 

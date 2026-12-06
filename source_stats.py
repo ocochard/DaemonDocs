@@ -6,7 +6,7 @@ Designed to be re-run after each batch of chapter generations to see
 how the writer's reach is evolving.
 
 Usage:
-    python3 source_stats.py                  # default: scan /tmp/*.log
+    python3 source_stats.py                  # default: per-chapter runner logs
     python3 source_stats.py path1 path2 ...  # explicit log files
 
 This is a temporary tool — once `run_chapter` grows a per-chapter
@@ -20,13 +20,12 @@ import re
 import sys
 from collections import Counter, defaultdict
 
-# Files scanned when no CLI args are given. The patterns cover:
-#   - validation regen logs (fw1-validation.log, fw2-validation.log)
-#   - parallel batch logs (fw1-batch*.log, fw2-batch*.log, fw2-ch*.log)
-#   - per-wave / per-chapter logs (wave*-{fw1,fw2,mac}-ch*.log)
+# Files scanned when no CLI args are given: the per-chapter logs the queue
+# runner (scripts/regen-runner.sh) writes as $REGEN_DIR/<label>-ch<N>.log.
+# The runner's own <label>.log holds no tool calls and does not match.
+REGEN_DIR = os.environ.get("REGEN_DIR", "/tmp/regen-queue")
 DEFAULT_GLOBS = [
-    "/tmp/fw[12]-*.log",
-    "/tmp/wave*.log",
+    os.path.join(REGEN_DIR, "*-ch*.log"),
 ]
 
 
@@ -43,14 +42,28 @@ def default_logs():
 
 LOGS = sys.argv[1:] if len(sys.argv) > 1 else default_logs()
 
-chapter_re = re.compile(r"^Generating chapter (\d+): (.*?)$", re.MULTILINE)
+# run_chapter's start-of-chapter banner, `  Chapter: <title>`. The two
+# leading spaces matter: the rich-rendered prompt echo also contains
+# "## Chapter: ..." lines, boxed, which must not start a new segment.
+chapter_re = re.compile(r"^  Chapter: (.*?)$", re.MULTILINE)
 
-# Tool calls in CodeAgent step output: print(toolname(arg=...))
-read_re = re.compile(r"""read_freebsd_source\(\s*path\s*=\s*['"]([^'"]+)['"]""")
-search_re = re.compile(r"""search_books\(\s*query\s*=\s*['"]([^'"]+)['"]""")
-dirmap_re = re.compile(r"""directory_map\(\s*path\s*=\s*['"]([^'"]+)['"]""")
-explore_re = re.compile(r"""explore_tree\(\s*path\s*=\s*['"]([^'"]+)['"]""")
-resolve_re = re.compile(r"""resolve_c_definition\(\s*symbol\s*=\s*['"]([^'"]+)['"]""")
+
+# Tool calls in CodeAgent step output: print(toolname(arg=...)).
+# Same shapes as generate-doc.py's _STATS_TOOL_PATTERNS, copied rather than
+# imported (importing generate-doc.py pulls in smolagents, numpy, PyPDF2),
+# and widened to positional calls (`read_freebsd_source("sys/...")`), which
+# the writer does emit: 63 of 2810 calls in the fw-ch*.log set of
+# 2026-12-06. Keep the two in step when a tool is added.
+def _tool_re(tool, kwarg):
+    return re.compile(
+        tool + r"""\(\s*(?:""" + kwarg + r"""\s*=\s*)?['"]([^'"]+)['"]""")
+
+
+read_re = _tool_re("read_freebsd_source", "path")
+search_re = _tool_re("search_books", "query")
+dirmap_re = _tool_re("directory_map", "path")
+explore_re = _tool_re("explore_tree", "path")
+resolve_re = _tool_re("resolve_c_definition", "symbol")
 
 file_reads = Counter()
 top_dir_reads = Counter()
@@ -75,7 +88,7 @@ for log in LOGS:
         for i, m in enumerate(chapter_matches):
             start = m.end()
             end = chapter_matches[i + 1].start() if i + 1 < len(chapter_matches) else len(text)
-            segments.append((m.group(2).strip(), text[start:end]))
+            segments.append((m.group(1).strip(), text[start:end]))
 
     for ch_title, seg in segments:
         for path in read_re.findall(seg):

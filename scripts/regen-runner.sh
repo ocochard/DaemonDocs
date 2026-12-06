@@ -16,9 +16,12 @@
 # repeat calls on one symbol, 2 max_steps hits, vs 0 with thinking on).
 # It killed ch3/ch4/ch5/ch6 at max_steps=80 on the 2026-08-22 run.
 #
-# Pop is atomic via lockf(1) on queue.lock. Append to queue.txt is safe
-# without locking (write-append is atomic for short lines on FreeBSD).
-# Loop exits when queue.txt is empty (or only whitespace remains).
+# Pop is atomic via lockf(1) on queue.lock. Appending to queue.txt must
+# take the same lock: the pop rewrites the file (sed -i, mv) into a new
+# inode, so an unlocked `echo N >> queue.txt` landing mid-pop goes to the
+# old inode and is silently lost. Append with:
+#   lockf -k queue.lock sh -c 'echo N >> queue.txt'
+# Blank lines are skipped. Loop exits when no chapter number remains.
 #
 # Crash recovery: popping a chapter and finishing it are not one
 # transaction, so a host reboot loses whatever was in flight — the number
@@ -52,17 +55,20 @@ set -u
 
 # --recover may appear anywhere; strip it out before reading positionals so
 # the existing "runner.sh LABEL URL [RTHINK]" call sites keep working.
+# Rotating through "$@" keeps every other argument intact, including an
+# empty one: rebuilding from a word-split string dropped it and shifted
+# the later positionals into the wrong slots.
 RECOVER=0
-args=""
-for a in "$@"; do
+n=$#
+while [ "$n" -gt 0 ]; do
+    a=$1
+    shift
+    n=$((n - 1))
     case "$a" in
         --recover) RECOVER=1 ;;
-        *) args="$args $a" ;;
+        *) set -- "$@" "$a" ;;
     esac
 done
-# Word-splitting here is intentional: every arg is a label, URL or digit.
-# shellcheck disable=SC2086
-set -- $args
 
 LABEL="${1:?LABEL required}"
 URL="${2:?OPENAI_BASE_URL required}"
@@ -74,7 +80,9 @@ RATENUM="${4:-0}"
 
 # Directory holding queue.txt, logs and inflight state. Defaults to the
 # directory this script lives in, so moving the harness needs no edit.
-QUEUE_DIR="${REGEN_DIR:-$(cd "$(dirname "$0")" && pwd)}"
+# Made absolute: the script cd's into the repo below, after which a
+# relative REGEN_DIR would point somewhere else entirely.
+QUEUE_DIR=$(cd "${REGEN_DIR:-$(dirname "$0")}" 2>/dev/null && pwd)
 # `./runner.sh` invoked from a different cwd resolves dirname to THAT cwd,
 # which would silently run against the wrong directory. Require the dir to
 # actually hold this script and its siblings, so a stray copy elsewhere
@@ -131,6 +139,10 @@ fi
 # Queue file is overridable so an A/B can give each arm its own chapter
 # list; unset it and the shared queue.txt behaves exactly as before.
 QUEUE="${QUEUE_FILE:-$QUEUE_DIR/queue.txt}"
+case "$QUEUE" in
+    /*) ;;
+    *) QUEUE="$PWD/$QUEUE" ;;   # same reason as QUEUE_DIR: we cd below
+esac
 LOCK="$QUEUE_DIR/queue.lock"
 LOG="$QUEUE_DIR/$LABEL.log"
 INFLIGHT="$QUEUE_DIR/queue.inflight.$LABEL"
@@ -147,6 +159,8 @@ INFLIGHT="$QUEUE_DIR/queue.inflight.$LABEL"
 # extends the quiet window further still, which is where all four
 # 2026-08-22 kills actually landed.
 WATCHDOG_SECS="${WATCHDOG_SECS:-2400}"
+# How often the watchdog samples the log. Only the tests lower it.
+WATCHDOG_POLL_SECS="${WATCHDOG_POLL_SECS:-60}"
 
 # Repo root. Everything below runs relative to it (.venv/bin/python,
 # generate-doc.py), so a wrong value here fails in confusing ways much
@@ -220,71 +234,113 @@ fi
 
 echo "[$LABEL] starting at $(date -u +%FT%TZ) endpoint=$URL reviewer_thinking=$RTHINK rationale_enum=$RATENUM watchdog=${WATCHDOG_SECS}s recover=$RECOVER model_alias=$MODEL_ALIAS($ALIAS_SRC) repo=$REPO_DIR($REPO_SRC)" >> "$LOG"
 
+# Queue edits. Each runs as `sh -c "$SCRIPT" sh ARGS...` under lockf, with
+# paths passed as positional arguments rather than spliced into the quoted
+# script, so a path with a quote or space in it cannot change the code.
+# Callers MUST check the exit status: lockf exits 75 when the lock wait
+# times out, without running the script at all, and that empty output once
+# read as "queue empty" and stopped the runner with chapters still queued.
+# -k keeps queue.lock in place, which lockf(1) recommends whenever several
+# processes contend for one lock (it is what guarantees lock ordering).
+#
+# Pop: skip blank lines, claim the first chapter number, delete its line.
+# Prints the number, or nothing when the queue holds no chapter. The claim
+# goes into the inflight file BEFORE the line is deleted, inside the same
+# critical section: a crash in between leaves the chapter both queued and
+# claimed, which --recover turns into at worst a duplicate run, whereas
+# the reverse order loses it. The claim is written via a temp file and mv:
+# a redirection straight at the inflight file truncates it even when the
+# guarding test fails, which once wiped the record --recover needs.
+POP_SH='
+    q=$1 inf=$2
+    [ -f "$q" ] || exit 0
+    while [ -s "$q" ]; do
+        n=$(head -n 1 "$q" | tr -d "[:space:]")
+        if [ -n "$n" ]; then
+            { printf "%s\n" "$n" > "$inf.tmp" && mv "$inf.tmp" "$inf"; } || exit 1
+        fi
+        if ! sed -i "" -e 1d "$q"; then
+            [ -z "$n" ] || rm -f "$inf"
+            exit 1
+        fi
+        if [ -n "$n" ]; then
+            printf "%s\n" "$n"
+            exit 0
+        fi
+    done
+    exit 0
+'
+# Requeue: push every non-blank line of a record file onto the FRONT of the
+# queue, one chapter per line. An interrupted chapter is older work than
+# anything still queued, and the queue is in chapter order.
+REQUEUE_SH='
+    src=$1 q=$2
+    grep -v "^[[:space:]]*$" "$src" > "$q.recover"
+    [ $? -le 1 ] || exit 1
+    if [ -f "$q" ]; then
+        cat "$q" >> "$q.recover" || exit 1
+    fi
+    mv "$q.recover" "$q"
+'
+requeue_front() {
+    lockf -k -s -t 30 "$LOCK" sh -c "$REQUEUE_SH" sh "$1" "$QUEUE"
+}
+
 # Startup inflight handling. A leftover file means the previous run of this
 # label died between popping a chapter and finishing it.
+#
+# Either way it is moved aside first. $INFLIGHT is about to be reused as
+# this run's live claim, and the per-chapter `rm -f` release would delete
+# the crashed run's number as soon as the first chapter finished, silently
+# destroying the thing --recover needs. It is APPENDED to .stale, never
+# moved over it: .stale may already hold an earlier crash's chapter that
+# was never recovered.
 if [ -s "$INFLIGHT" ]; then
-    STALE=$(tr -d '[:space:]' < "$INFLIGHT")
-    if [ "$RECOVER" = "1" ]; then
-        # Push back onto the FRONT: an interrupted chapter is older work
-        # than anything still queued, and the queue is in chapter order.
-        lockf -s -t 30 "$LOCK" sh -c '
-            printf "%s\n" "'"$STALE"'" > "'"$QUEUE"'.recover"
-            cat "'"$QUEUE"'" >> "'"$QUEUE"'.recover"
-            mv "'"$QUEUE"'.recover" "'"$QUEUE"'"
-        '
-        rm -f "$INFLIGHT" "$INFLIGHT.tmp"
-        echo "[$LABEL] $(date -u +%FT%TZ) recovered chapter $STALE from $INFLIGHT; re-queued at front" >> "$LOG"
-    else
+    STALE=$(grep -v '^[[:space:]]*$' "$INFLIGHT" | tr -s '[:space:]' ' ')
+    if ! cat "$INFLIGHT" >> "$INFLIGHT.stale"; then
+        echo "[$LABEL] $(date -u +%FT%TZ) ERROR: could not preserve stale inflight chapter(s) $STALE into $INFLIGHT.stale; exiting" >> "$LOG"
+        exit 1
+    fi
+    rm -f "$INFLIGHT" "$INFLIGHT.tmp"
+    if [ "$RECOVER" != "1" ]; then
         # Do not requeue: another runner with this label may be alive and
         # working on that very chapter. Requeuing here would double-generate.
-        #
-        # But DO move the evidence aside. $INFLIGHT is about to be reused as
-        # this run's live claim, and the per-chapter `rm -f` release would
-        # delete the crashed run's number as soon as the first chapter
-        # finished — silently destroying the thing --recover needs and
-        # making the whole recovery path unreachable. Preserve it under
-        # .stale, which nothing in the claim/release cycle touches.
-        mv "$INFLIGHT" "$INFLIGHT.stale"
-        echo "[$LABEL] $(date -u +%FT%TZ) WARNING: stale inflight chapter $STALE preserved as $INFLIGHT.stale; NOT re-queued. Confirm no runner is alive (pgrep -f \"runner.sh $LABEL\"), then re-queue it with: printf '$STALE\\n' | cat - $QUEUE | sponge $QUEUE  (or restart with --recover)" >> "$LOG"
+        echo "[$LABEL] $(date -u +%FT%TZ) WARNING: stale inflight chapter(s) $STALE preserved in $INFLIGHT.stale; NOT re-queued. Confirm no runner is alive (pgrep -f \"runner.sh $LABEL\"), then restart with --recover, or re-queue by hand with: lockf -k $LOCK sh -c 'cat $INFLIGHT.stale $QUEUE > $QUEUE.new && mv $QUEUE.new $QUEUE && rm $INFLIGHT.stale'" >> "$LOG"
     fi
 fi
 
-# --recover also honours a previously preserved .stale record, so the
-# documented two-step (plain restart warns, then restart with --recover)
-# actually works.
+# --recover re-queues everything preserved in .stale, which covers both a
+# crash just found above and an earlier plain restart's warning, so the
+# documented two-step (plain restart warns, then --recover) works.
 if [ "$RECOVER" = "1" ] && [ -s "$INFLIGHT.stale" ]; then
-    STALE=$(tr -d '[:space:]' < "$INFLIGHT.stale")
-    lockf -s -t 30 "$LOCK" sh -c '
-        printf "%s\n" "'"$STALE"'" > "'"$QUEUE"'.recover"
-        cat "'"$QUEUE"'" >> "'"$QUEUE"'.recover"
-        mv "'"$QUEUE"'.recover" "'"$QUEUE"'"
-    '
+    STALE=$(grep -v '^[[:space:]]*$' "$INFLIGHT.stale" | tr -s '[:space:]' ' ')
+    requeue_front "$INFLIGHT.stale"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "[$LABEL] $(date -u +%FT%TZ) ERROR: could not re-queue chapter(s) $STALE (rc=$rc, 75 = queue lock timeout); kept $INFLIGHT.stale; exiting" >> "$LOG"
+        exit 1
+    fi
     rm -f "$INFLIGHT.stale"
-    echo "[$LABEL] $(date -u +%FT%TZ) recovered chapter $STALE from $INFLIGHT.stale; re-queued at front" >> "$LOG"
+    echo "[$LABEL] $(date -u +%FT%TZ) recovered chapter(s) $STALE from $INFLIGHT.stale; re-queued at front" >> "$LOG"
 fi
 
+lock_busy=0
 while :; do
-    # Atomic pop-and-claim: lockf serializes; sed -i deletes the first
-    # line; the same critical section records the number in the inflight
-    # file. Claiming inside the lock is the whole point — a crash between
-    # the delete and the claim would lose the chapter, which is the bug
-    # this file exists to prevent.
-    # Note the guard runs BEFORE any redirection at $INFLIGHT. Writing
-    # `... > "$INFLIGHT"` guarded by a test truncates the file even when
-    # the test fails, because the shell opens the target first — that
-    # wiped the stale record on every plain restart, destroying exactly
-    # the number `--recover` needs. Write via a temp file and mv instead.
-    N=$(lockf -s -t 30 "$LOCK" sh -c '
-        n=$(head -n 1 "'"$QUEUE"'")
-        sed -i "" -e "1d" "'"$QUEUE"'"
-        if [ -n "$(echo "$n" | tr -d "[:space:]")" ]; then
-            printf "%s\n" "$n" > "'"$INFLIGHT"'.tmp"
-            mv "'"$INFLIGHT"'.tmp" "'"$INFLIGHT"'"
+    N=$(lockf -k -s -t 30 "$LOCK" sh -c "$POP_SH" sh "$QUEUE" "$INFLIGHT")
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        # 75: lockf waited 30s without getting the lock and ran nothing.
+        # The pop itself takes milliseconds, so that is someone holding
+        # the lock by hand; wait a while for them rather than give up.
+        if [ "$rc" -eq 75 ] && [ "$lock_busy" -lt 10 ]; then
+            lock_busy=$((lock_busy + 1))
+            echo "[$LABEL] $(date -u +%FT%TZ) queue lock busy (lockf rc=75), retry $lock_busy/10" >> "$LOG"
+            continue
         fi
-        printf "%s\n" "$n"
-    ')
-    # Strip whitespace.
-    N=$(echo "$N" | tr -d '[:space:]')
+        echo "[$LABEL] $(date -u +%FT%TZ) ERROR: queue pop failed (rc=$rc); exiting, $QUEUE left as is" >> "$LOG"
+        exit 1
+    fi
+    lock_busy=0
     if [ -z "$N" ]; then
         echo "[$LABEL] queue empty at $(date -u +%FT%TZ); exiting" >> "$LOG"
         break
@@ -315,7 +371,7 @@ while :; do
     killed_by_watchdog=0
 
     while kill -0 "$PYPID" 2>/dev/null; do
-        sleep 60
+        sleep "$WATCHDOG_POLL_SECS"
         # If python exited during the sleep, break out and let wait collect.
         kill -0 "$PYPID" 2>/dev/null || break
 

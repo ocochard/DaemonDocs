@@ -232,7 +232,7 @@ flowchart TD
     FactFix["**Step 5 — Fact-fix** (writer agent)<br/>_build_fact_check_prompt(chapter, draft, facts)<br/>corrects bad paths, replaces missing symbols,<br/>removes unfixable claims"]
     FactFix --> Write
 
-    Write["**Step 6 — Atomic write**<br/>rename existing output → .bak<br/>_atomic_write (tempfile + fsync + os.replace)<br/>delete .bak on success / restore on failure"]
+    Write["**Step 6 — Atomic write**<br/>_atomic_write (tempfile + fsync + os.replace)<br/>under the navigation lock"]
     Write --> End([chapter file in FreeBSD src tree])
 
     classDef writer fill:#dbeafe,stroke:#1e40af,color:#1e3a8a;
@@ -304,9 +304,9 @@ prompt can stay small and focused.
    paths, replaces missing structs with verified ones, and removes unfixable
    claims. Same writer agent as Step 1 — has full source access via tools.
 
-6. **Atomic write.** Existing output is renamed to `.bak`, the new draft is
-   atomically replaced into place via `_atomic_write` (tempfile + fsync +
-   `os.replace`), and the backup is deleted on success / restored on failure.
+6. **Atomic write.** The new draft is atomically replaced into place via
+   `_atomic_write` (tempfile + fsync + `os.replace`), under the shared
+   navigation lock so a concurrent runner's nav rewrite cannot clobber it.
    If review didn't approve or fact-fix crashed, an `UNVERIFIED DRAFT` banner
    is inserted under the H1.
 
@@ -516,7 +516,7 @@ DaemonDocs/
 └── .index/                ← cached corpus + TF-IDF index (gitignored)
     ├── books_corpus.txt
     ├── book_hashes.json
-    ├── tfidf_index_matrix.npy
+    ├── tfidf_index_matrix.npz
     └── tfidf_index_meta.json
 ```
 
