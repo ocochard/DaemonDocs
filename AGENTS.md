@@ -31,16 +31,24 @@ launch jobs. See `CODE_MAP.md` "Execution topology."
 
 **Each recipe has its own alias, so `curl -s <endpoint>/models` does
 identify what is loaded.** The launcher (`llmsrv.sh`, outside this repo)
-has two slots, and the alias is one-to-one with the slot:
+has two models (`MODEL=`), each with or without its MTP draft head
+(`SPEC=`), and the alias is one-to-one with the pair:
 
-| slot | weights | alias |
-|---|---|---|
-| `qwen38-mtp` (default) | ggml-org Qwen3.8-27B **Q8_0** + Q8_0 sidecar MTP draft head | `Qwen3.8-27B-Q8_0-MTP` |
-| `qwen38-q8` | unsloth Qwen3.8-27B **Q8_K_XL**, no draft head | `Qwen3.8-27B-UD-Q8_K_XL` |
+| `MODEL` | weights | alias (`SPEC=1`, default) | alias (`SPEC=0`) |
+|---|---|---|---|
+| `qwen4` (default) | ggml-org Qwen4-35B-A3B **Q8_0** MoE + Q8_0 sidecar MTP head | `Qwen4-35B-A3B-Q8_0-MTP` | `Qwen4-35B-A3B-Q8_0` |
+| `flashnext` | unsloth Qwen3.8-Flash-Next 125B/6B-active MoE, UD-IQ3_XXS + Q8_0 MTP head | `Qwen3.8-Flash-Next-UD-IQ3_XXS-v3.1-MTP` | `Qwen3.8-Flash-Next-UD-IQ3_XXS-v3.1` |
 
-Note the two slots are different repos *and* different quants, not one
-model with speculative decoding toggled. `qwen38-mtp` is the launcher
-default; `qwen38-q8` is the spec-off fallback.
+`SPEC=0` is the same weights with the draft head dropped, so it is the
+spec-off fallback for either model. As of 2026-12-06 all three endpoints
+serve `Qwen4-35B-A3B-Q8_0-MTP`.
+
+**The pipeline has not been measured on the MoE models.** Every
+calibration in this file and in `FUTURE_IMPROVEMENTS.md` (MTP
+acceptance, reasoning on vs off, step and token budgets) was taken on
+the earlier dense Qwen3.8-27B, and the last MoE regen on the AI-doc
+branch (Qwen3.6-35B-A3B) was committed as "too much hallucinations".
+Run a canary of a few chapters on a new model before a full regen.
 
 **You normally do not set `MODEL_ALIAS`.** `scripts/regen-runner.sh`
 resolves it from the endpoint's own `/v1/models` at startup
@@ -49,7 +57,7 @@ source it used as
 `model_alias=<alias>(endpoint|env|fallback-literal)`. Setting
 `MODEL_ALIAS` explicitly still wins, and is only needed to force a
 mismatch deliberately. Resolution happens once at startup, so an
-endpoint restarted onto the other slot mid-run keeps receiving the
+endpoint restarted onto another model mid-run keeps receiving the
 stale alias; the log line is where that shows up.
 
 Earlier revisions of this file claimed the two recipes deliberately
@@ -91,9 +99,10 @@ decoding: generate a few tokens, then read
 
 - `draft_tokens_total 0` → MTP is not loaded at all.
 - `draft > 0, accepted 0` → the FreeBSD dead load. Restart, check
-  `dmesg | grep gfxhub`, and fall back to `qwen38-q8` if it recurs.
-- both nonzero → live. Measured 2026-09-03 on the Q8/Q8 pairing,
-  against ~34% for the 2026-08-15 Q4 pairing:
+  `dmesg | grep gfxhub`, and restart with `SPEC=0` if it recurs.
+- both nonzero → live. Measured 2026-09-03 on the earlier Qwen3.8-27B
+  Q8/Q8 pairing, against ~34% for the 2026-08-15 Q4 pairing (not yet
+  re-measured on `qwen4`, which runs the head at `--spec-draft-n-max 2`):
 
   | endpoint | draft | accepted | acceptance | drafts | per-position |
   |---|---|---|---|---|---|
@@ -108,11 +117,18 @@ Reading the server's argv, log, or HTTP endpoints is read-only
 inspection, not "launching a job", and is fine.
 
 **The model is a reasoning model** and both agents keep reasoning
-enabled. Do not "optimize" it away: it is ~3x faster per call and far
+enabled (the measurement below was on Qwen3.8-27B). Do not "optimize" it away: it is ~3x faster per call and far
 more expensive per chapter, because the writer substitutes tool calls
 for deliberation and stops converging (with thinking off it hit
 `max_steps` twice and called one symbol 24 times; with it on, zero and
 never above 2x). The post-mortem is in `FUTURE_IMPROVEMENTS.md`.
+
+**Tests:** `tests/run_all.sh` runs every suite (standalone scripts, no
+pytest; it picks up `.venv/bin/python`). Run it after any change to
+`generate-doc.py` or `scripts/regen-runner.sh`. With three endpoints,
+up to three runners share `SRC_ROOT` and `INDEX_DIR`; `_shared_lock` in
+`generate-doc.py` serializes the corpus, index and README writes, so a
+new writer to any shared file must take it too.
 
 **Do not commit or push.** The user manages git themselves.
 Suggest commit messages as text only.

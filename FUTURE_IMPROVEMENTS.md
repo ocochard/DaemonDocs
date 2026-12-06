@@ -2,7 +2,7 @@
 
 Ideas for expanding coverage and raising the value of generated chapters.
 Originally captured during a discussion about a 13-chapter set; the set
-has since grown to **25 chapters** (Tier-1 Phase A is largely complete).
+has since grown to **43 chapters** (Tier-1 Phase A is largely complete).
 The remaining backlog is in pattern chapters, navigation, and pipeline
 quality.
 
@@ -16,6 +16,115 @@ pipeline is the way it is, and several have load-bearing comments in
 ---
 
 ## Pipeline quality issues observed in real runs
+
+### [DONE — shipped 2026-12-06, commit 8433d3f] Whole-pipeline audit: about 45 silent failures, none of which any run had surfaced
+
+**How it was found.** Not from a run. Five reviewers each read one
+region of `generate-doc.py` (plus `regen-runner.sh` and
+`source_stats.py`) and reproduced every finding against
+`~/freebsd-src` before reporting it. The point worth keeping is the
+method: every defect below was invisible in the logs, because each one
+either produced a plausible result or failed in the direction nobody
+inspects. The 23 existing tests all passed throughout.
+
+**What was broken, grouped by what it cost.**
+
+*Could lose a chapter or ship wrong content with no banner:*
+- `_FUNC_SIG_RE` still had the non-atomic repeated group behind the
+  6.8 h hang (only `_FENCED_FUNC_DEF_RE` had been fixed). A 3-row
+  space-aligned text table took 13.9 s, four rows did not finish in
+  180 s, and `_real_function_signature` over `cxgb_regs.h` ran past
+  9 minutes. The atomic group alone was not enough: the lazy argument
+  list was quadratic and each token was ambiguous on its own, so a
+  16.8 MB header still took 370 s. Now 0.02 s on `cxgb_regs.h`. The old
+  regex also returned wrong arities from the tree (`vm_page_alloc` 1,
+  real 3), so the arity check had been comparing drafts against garbage.
+- The hang detector could not fire during a regex hang at all: `_sre`
+  holds the GIL for the whole match, so the watchdog thread is starved.
+  The "works even in a C-level regex" claim in CODE_MAP was false. A
+  native `faulthandler` timer, re-armed every tick, now covers it.
+- The review gate approved `{"criteria": {"accuracy": "PASS"}}` and
+  `"fail: …"` in lowercase, contradicting its own docstring. It now
+  walks `_REVIEW_CRITERIA`; a missing criterion is a FAIL.
+- smolagents' `run(reset=True)` resets memory only; the Python
+  executor's variables survive. Every writer prompt says to put the
+  chapter in `content`, so a failed assignment followed by
+  `final_answer(content)` returned the *previous stage's* chapter. Now
+  reset in `_run_agent` before each run.
+- A crash in `fact_check_draft` lost an approved draft; `_extract_json`
+  could return a list and crash at `review_json.get`; the final revision
+  was never reviewed; fact-fix output was never re-checked.
+- Generated chapters were fed back as source. `sys/README.md` is
+  chapter 3's output, and both the corpus builder and
+  `gather_source_context` read it as upstream documentation, so a fact
+  invented in one run returned in the next labelled as FreeBSD's own.
+  Both now skip `_is_daemondocs_generated` files.
+- `build_book_corpus` re-appended retained books without their
+  `### SOURCE:` header, the same bug fixed in `extract_freebsd_docs`
+  but not here: adding one book turned every earlier book into
+  unindexed text.
+
+*Verifier false results (the reviewer relays these as FAILs):*
+DTrace probes spelled with `-` (source uses `__`), the
+`SDT_PROBE_DEFINEn_XLATE` forms, and every `fbt`/`syscall` probe were
+reported hallucinated; `DDB` and `GDB` failed a `{3,}` length floor;
+81 of 128 tab-defined structs never reached field verification; a
+struct body with a nested union escaped extraction; wildcard paths got
+confident wrong "corrections". In the other direction, function names
+that survive only in comments verified as present (`getpbuf`,
+`relpbuf`, removed from the tree).
+
+*Writer tools that misled the model:* `resolve_c_definition` matched
+by substring (`struct proc` returned 15 structs, none of them
+`struct proc`) while the prompt named it as the copy-verbatim source;
+`read_freebsd_source` stopped at 4000 characters with no way to read
+on (`struct proc` starts at byte 27099, now `start_line`);
+`directory_map` cut off its own "+N more" note; `textwrap.dedent` was a
+no-op on all three prompts, so headings reached the model indented 8+
+spaces (writer 4312 lines across the 40 chapters, now 0).
+
+*Search corpus:* `_clean_troff` dropped every mdoc macro line, so API
+names left the man9 text; `_clean_asciidoc` deleted underscores inside
+identifiers; the TF-IDF matrix was a dense 746 MB `.npy` (now an 11 MB
+CSR `.npz` with a format version); the git-log splitter never split.
+
+*Runner and concurrency:* a `lockf` timeout read as "queue empty",
+`--recover` deleted the record when its requeue failed, a blank queue
+line stopped the runner, and a second crash overwrote the first one's
+`.stale`. Two runners could race on the corpus write and on the
+navigation rewrite; `_shared_lock` now serializes both, and
+`run_chapter`'s final write. Navigation linked to chapters not yet
+generated.
+
+**Lessons.**
+1. *A verifier that cannot see a claim class must say so; one that
+   silently returns "fine" is worse than none.* Half the findings were
+   this shape: a substring match, a length floor, a byte cap compared to
+   characters, a cache that stored a transient failure as success.
+2. *Regex hangs recur.* This is the third. Any new pattern with a
+   repeated group needs an adversarial timing test (aligned tables,
+   long double-spaced runs) in a child process, as
+   `tests/test_func_sig_hang.py` does.
+3. *The pipeline's output lives in its input tree.* Anything that reads
+   `SRC_ROOT` must assume it may be reading its own past output.
+
+**Behaviour changes to watch on the next run.** One extra reviewer
+call per chapter that ends unapproved (the final revision is graded).
+Fact-check re-runs after fact-fix and a fragment-sized fact-fix is
+rejected, so the UNVERIFIED rate may rise; given that eight of nine
+blocking FAILs in the 2026-09-03/04 triage were false positives (see
+"Reviewer invents source-level contradictions"), measure it before
+assuming the gate got better. Every book is re-extracted and the index
+rebuilt once. Prompts now render as real markdown headings, with the
+wording unchanged apart from `start_line` and the per-chapter section
+list.
+
+**Known gaps left open.** The tool-stats patterns miss positional calls,
+so the per-chapter banner undercounts. `_FENCED_FUNC_DEF_RE` has the
+same per-token ambiguity the old `_FUNC_SIG_RE` had. `_mask_fenced_blocks`
+misses single-line fences. `malloc()` itself is unresolvable (defined as
+`(malloc)(...)`). Return types like `char **foo(void)` are missed by
+both signature regexes.
 
 ### [DONE — shipped 2026-09-02] The struct verifier picked the biggest homonym and called it authoritative, so ch4 was told its correct fields were hallucinated
 
@@ -2910,17 +3019,20 @@ purely a "more entries in the YAML" exercise. Ranked by value:
 | **bhyve VMM** | `sys/amd64/vmm/` | **[DONE]** chapter 23 |
 | **DTrace framework** | `sys/cddl/dev/dtrace/` | **[DONE]** chapter 24 |
 | **Network 802.11** | `sys/net80211/` | open — well-isolated, often touched |
-| **Kernel module loader** | `sys/kern/kern_linker.c`, `kern_module.c` | open — relevant any time someone writes a `.ko` |
+| **Kernel module loader** | `sys/kern/kern_linker.c`, `kern_module.c` | **[DONE]** chapter 6 (Kernel Modules and the Linker) |
 | **netgraph** | `sys/netgraph/` | **[DONE]** chapter 25 (entry added; first generation pending) |
-| **kqueue / event notification** | `sys/kern/kern_event.c` | open — distinctive FreeBSD event API |
-| **TrustedBSD MAC framework** | `sys/security/mac/` | open — pluggable MAC, underpins parts of Capsicum |
-| **Linuxulator** | `sys/compat/linux/` | open — Linux ABI emulation |
+| **kqueue / event notification** | `sys/kern/kern_event.c` | **[DONE]** chapter 10 (Signals, kqueue, and IPC) |
+| **TrustedBSD MAC framework** | `sys/security/mac/` | **[DONE]** chapter 31 (Credentials, Privilege, and the MAC Framework) |
+| **Linuxulator** | `sys/compat/linux/` | open — Linux ABI emulation. Not the same as LinuxKPI (chapter 43) |
+| **PCI / PCI Express** | `sys/dev/pci/`, `sys/x86/pci/` | **[ADDED 2026-12-06]** chapter 41, first generation pending |
+| **ACPI** | `sys/dev/acpica/`, `sys/contrib/dev/acpica/include/` | **[ADDED 2026-12-06]** chapter 42, first generation pending |
+| **LinuxKPI** | `sys/compat/linuxkpi/` | **[ADDED 2026-12-06]** chapter 43, first generation pending |
 
-Phase A is now largely complete: 12 of the original 8 + 4 added chapters
-landed (GEOM, CAM, ZFS, VNET, pf, ipfw, NIC drivers, Capsicum, Locking,
-bhyve, DTrace, netgraph). The chapter set has grown from 13 to **25**.
-Remaining candidates are listed above; pick whichever has demonstrated
-user value.
+Phase A is now largely complete. The chapter set has grown from 13 to
+**43**, including the three networking deep-dives below (chapters
+36-38). PCI, ACPI and LinuxKPI were added on 2026-12-06 because they were
+the most-touched subsystems in recent driver work and had no chapter.
+Remaining candidates: net80211 and the Linuxulator.
 
 #### Networking deep-dive chapters (gated on struct-body fact-check)
 
@@ -3081,8 +3193,8 @@ Each phase is independent — stop after any phase if it's enough.
 ### [LARGELY DONE] Phase A: Tier-1 subsystem chapters
 12 of the originally-listed candidates landed (GEOM, CAM, ZFS, VNET,
 pf, ipfw, NIC drivers, Capsicum, Locking, bhyve, DTrace, netgraph).
-Open candidates: net80211, kernel module loader, kqueue, MAC framework,
-Linuxulator — pick if/when they show demonstrated value.
+Open candidates: net80211, Linuxulator — pick if/when they show
+demonstrated value.
 
 ### Phase B: Tier-1 pattern chapters (still open)
 Append ~5 cross-cutting entries (KPI/KBI, SYSCTL, tunables/options,
