@@ -7608,11 +7608,29 @@ def _extract_struct_names(text: str) -> List[str]:
     # reviewer's "Missing structs" list, so the reviewer was told to
     # FAIL the Accuracy criterion over three English words the draft
     # never claimed were types.
+    #
+    # Prose vs code (2026-12-06). The word list could not keep up: the
+    # MoE canaries added `immediately`, `you`, `explains`, `assignment`
+    # and `overlays` ("the struct assignment ...") to the reviewer's
+    # missing-struct list, one of which cost ch36 its banner. A citation
+    # of a real type sits in backticks or a code block; in plain prose a
+    # `struct NAME` now counts only if NAME cannot be an English word
+    # (it has `_`, a digit or an uppercase letter), which still catches
+    # a prose fabrication like `struct bi_module`. Accepted cost: an
+    # unbackticked plain-word type in prose goes unchecked.
+    code_spans = [(c.start(), c.end()) for c in re.finditer(
+        r"```.*?```|`[^`\n]+`", text, re.DOTALL)]
+
+    def _in_code(pos: int) -> bool:
+        return any(a <= pos < b for a, b in code_spans)
+
     for m in re.finditer(r'(?<![\w-])struct\s+([a-zA-Z_]\w*)\b', text):
         name = m.group(1)
         if name in ('struct', 'structs', 'structname'):
             continue
         if name.lower() in _ENGLISH_AFTER_STRUCT:
+            continue
+        if not _in_code(m.start()) and re.fullmatch(r"[a-z]+", name):
             continue
         structs.append(name)
     # Form 2: `` `IDENT` structure`` (with the backticks). Identifier
@@ -8015,8 +8033,12 @@ def _batched_grep_present(symbols: List[str], pattern_template: str,
     # Stage 2: shape filter so the 1 MB cap holds candidate definitions.
     fixed_args = " ".join(f"-e {shlex.quote(s)}" for s in symbols)
     roots_arg = " ".join(f"{shlex.quote(r)}/" for r in roots)
+    # `*.m` too: kobj interface files define real C functions in their
+    # CODE { } blocks (null_route_interrupt in pcib_if.m). Canary 6
+    # (2026-12-06) failed ch41's Accuracy on two of them reported missing.
     cmd = (
-        f"grep -rhwF --include='*.c' --include='*.h' {fixed_args} "
+        f"grep -rhwF --include='*.c' --include='*.h' --include='*.m' "
+        f"{fixed_args} "
         f"{roots_arg} 2>/dev/null | "
         f"grep -E {shlex.quote(shape_grep)} | "
         f"head -c {_GREP_OUTPUT_CAP_BYTES}"
@@ -8371,6 +8393,14 @@ def _verify_functions(funcs: List[str], src_root: str,
         # and we accept them here too.
         r"^({alt})\s*\("
         r"|"
+        # Indented K&R name line. kobj `.m` CODE { } blocks indent whole
+        # functions, so `\tnull_route_interrupt(device_t pcib, ...)` never
+        # starts at column 0 (canary 6, 2026-12-06: ch41 failed Accuracy
+        # on two such functions). No trailing `;` keeps call statements
+        # (`\tfoo(x);`) out; a multi-line call still matching is harmless,
+        # since a real call proves the symbol exists.
+        r"^[ \t]+({alt})[ \t]*\([^;\n]*$"
+        r"|"
         # Function-pointer struct member -- see shape_grep note 3.
         r"\(\s*\*\s*({alt})\s*\)\s*\("
         r"|"
@@ -8399,6 +8429,9 @@ def _verify_functions(funcs: List[str], src_root: str,
             "^[ 	]*#?[ 	]*[A-Za-z_][A-Za-z0-9_ 	*]*[ 	*]"
             r"[A-Za-z_][A-Za-z0-9_]*[ 	]*\("
             r"|^[A-Za-z_][A-Za-z0-9_]*\("
+            # 2b. The same, indented (kobj .m CODE blocks), without a
+            #     trailing `;`. Literal tab, as above.
+            "|^[ 	]+[A-Za-z_][A-Za-z0-9_]*[ 	]*\\([^;]*$"
             # 3. Function-pointer struct members. A kmethod like
             #    `pgo_getpages()` or `sv_fetch_syscall_args()` is a real
             #    kernel entry point a chapter is right to name, but it has
