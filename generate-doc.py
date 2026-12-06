@@ -4721,6 +4721,148 @@ def _warn_on_token_truncation(agent, label: str) -> None:
           f"DAEMONDOCS_WRITER_MAX_TOKENS (0 disables the cap).")
 
 
+# --- Context-overflow guards ---------------------------------------------
+#
+# smolagents re-sends the whole agent memory on every step: each earlier
+# step's code (twice: model_output and the tool-call record) and each tool
+# output. Nothing ever drops, so context grows with steps x output size.
+# On 2026-12-06 ch36 and ch41 died at step ~69 with "request exceeds the
+# available context size (131072 tokens)" and wrote nothing. Two guards:
+#   1. _prune_old_steps (step callback) keeps the last _PRUNE_KEEP_STEPS
+#      steps verbatim and stubs older bulky ones, so context stays roughly
+#      flat however many steps run. Text the writer built lives in its
+#      Python variables, not in memory, so stubbing loses no work; a stub
+#      says how to get the content back.
+#   2. _recover_from_context_overflow turns an overflow into a degraded
+#      result instead of a lost chapter: salvage the chapter from the
+#      interpreter's variables, else retry once on fully stubbed memory
+#      with an instruction to call final_answer.
+_PRUNE_KEEP_STEPS = max(1, int(os.environ.get("DAEMONDOCS_PRUNE_KEEP_STEPS",
+                                              "6")))
+# Observations and code shorter than this stay as-is: stubbing them saves
+# nothing and costs the model a re-read.
+_PRUNE_MIN_CHARS = 800
+_PRUNE_CODE_HEAD_CHARS = 600
+
+
+def _prune_step(step) -> bool:
+    """Stub one step's bulky observation and code in place; True if changed."""
+    changed = False
+    obs = getattr(step, "observations", None)
+    if isinstance(obs, str) and len(obs) > _PRUNE_MIN_CHARS:
+        first = obs.strip().splitlines()[0][:200] if obs.strip() else ""
+        step.observations = (
+            f"{first}\n[... {len(obs)} chars of this older tool output "
+            f"elided to keep the context bounded; call the tool again if "
+            f"you still need it]")
+        changed = True
+    note = ("\n[... {n} chars of this older code elided to keep the "
+            "context bounded; any variables it assigned still hold their "
+            "full values, print them if you need to]")
+    out = getattr(step, "model_output", None)
+    if isinstance(out, str) and len(out) > _PRUNE_MIN_CHARS:
+        step.model_output = (out[:_PRUNE_CODE_HEAD_CHARS]
+                             + note.format(n=len(out)))
+        changed = True
+    for tc in getattr(step, "tool_calls", None) or []:
+        args = getattr(tc, "arguments", None)
+        if isinstance(args, str) and len(args) > _PRUNE_MIN_CHARS:
+            tc.arguments = (args[:_PRUNE_CODE_HEAD_CHARS]
+                            + note.format(n=len(args)))
+            changed = True
+    return changed
+
+
+def _prune_old_steps(memory_step, agent=None, keep: Optional[int] = None) -> int:
+    """smolagents step callback: stub all but the most recent steps.
+
+    smolagents calls step callbacks *before* appending the current step to
+    `agent.memory.steps`, so the current step plus the last `keep - 1`
+    stored ones stay verbatim. Returns how many steps were changed.
+    """
+    if agent is None:
+        return 0
+    keep = _PRUNE_KEEP_STEPS if keep is None else keep
+    steps = [st for st in agent.memory.steps
+             if hasattr(st, "observations") and hasattr(st, "model_output")]
+    old = steps[:-(keep - 1)] if keep > 1 else steps
+    changed = 0
+    for st in old:
+        if getattr(st, "_dd_pruned", False):
+            continue
+        if _prune_step(st):
+            changed += 1
+        st._dd_pruned = True
+    return changed
+
+
+def _is_context_overflow(exc: BaseException) -> bool:
+    """True if `exc` (or anything it wraps) is a context-size rejection."""
+    seen = 0
+    while exc is not None and seen < 5:
+        text = str(exc)
+        if ("exceed_context_size" in text
+                or "exceeds the available context" in text):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
+def _salvage_chapter_text(agent) -> Optional[Tuple[str, str]]:
+    """Find the chapter the writer was building in its interpreter state.
+
+    Prefers a variable named `content` (what every writer prompt asks
+    for), else the longest string that looks like a chapter: an H1 and at
+    least one H2. Returns (variable_name, text) or None.
+    """
+    state = getattr(getattr(agent, "python_executor", None), "state", None)
+    if not isinstance(state, dict):
+        return None
+
+    def _chapter_like(v) -> bool:
+        return (isinstance(v, str) and len(v) >= 2000
+                and v.lstrip().startswith("# ") and "\n## " in v)
+
+    if _chapter_like(state.get("content")):
+        return "content", state["content"]
+    best = None
+    for k, v in state.items():
+        if k.startswith("_") or not _chapter_like(v):
+            continue
+        if best is None or len(v) > len(best[1]):
+            best = (k, v)
+    return best
+
+
+def _recover_from_context_overflow(agent, label: str, exc: BaseException):
+    """Degrade a context overflow into a result; re-raise if impossible."""
+    print(f"  ⚠ {label}: context overflow — {str(exc)[:160]}")
+    found = _salvage_chapter_text(agent)
+    if found:
+        name, text = found
+        print(f"  ⚠ {label}: salvaged {len(text)} chars from interpreter "
+              f"variable `{name}` instead of losing the stage")
+        return text
+    for st in agent.memory.steps:
+        if hasattr(st, "observations") and hasattr(st, "model_output"):
+            _prune_step(st)
+            st._dd_pruned = True
+    print(f"  ⚠ {label}: nothing to salvage; retrying once on stubbed "
+          f"memory with a final_answer instruction")
+    retry_task = (
+        "Your context budget is exhausted and older tool outputs were "
+        "elided. Do NOT call any more tools. Use what is already in your "
+        "Python variables and what you know from the work so far to "
+        "produce the final result now, in a single step, by calling "
+        "final_answer(...) with the complete output the task asked for.")
+    try:
+        return agent.run(retry_task, reset=False, max_steps=3)
+    except Exception as exc2:
+        print(f"  ✗ {label}: overflow retry failed: {str(exc2)[:160]}")
+        raise exc
+
+
 def _run_agent(agent, label: str, prompt: str,
                stats: Optional[dict] = None) -> str:
     """Run an agent and warn if it hit its step cap.
@@ -4755,7 +4897,12 @@ def _run_agent(agent, label: str, prompt: str,
     # the dump readable, and the long quiet timeout is what keeps normal
     # multi-minute LLM latency from tripping it.
     with heartbeat(f"agent:{label}"):
-        result = agent.run(prompt)
+        try:
+            result = agent.run(prompt)
+        except Exception as exc:
+            if not _is_context_overflow(exc):
+                raise
+            result = _recover_from_context_overflow(agent, label, exc)
     if _hit_max_steps(agent):
         print(f"  ⚠ {label}: hit max_steps={getattr(agent, 'max_steps', '?')}"
               f" — output may be truncated")
@@ -4842,6 +4989,9 @@ def create_writer_agent(index: TfidfIndex):
         # exactly the drift mode the prompt warns against. Keeping the
         # sandbox honest is more reliable than relying on the prompt.
         additional_authorized_imports=["re", "json"],
+        # Keeps memory bounded across up to 80 steps — see the
+        # "Context-overflow guards" block above _run_agent.
+        step_callbacks=[_prune_old_steps],
         # 40 was too low for wide-scope networking chapters: the IP Layer
         # chapter (10 source files across sys/netinet, sys/netinet6,
         # sys/net/route) hit max_steps in *both* the draft and fact-fix
@@ -4897,6 +5047,7 @@ def create_reviewer_agent(index: TfidfIndex):
         ],
         model=model,
         additional_authorized_imports=["json", "re"],
+        step_callbacks=[_prune_old_steps],
         # 15 was generous and turned into a foot-gun: ch11 review pass 3
         # on 2026-05-03 burned 1h+ of fw on a single step that produced
         # 121K tokens of thinking with no parsed code, then ran into
