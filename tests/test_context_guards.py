@@ -43,6 +43,8 @@ from smolagents.models import ChatMessage, MessageRole, Model  # noqa: E402
 from smolagents.monitoring import LogLevel, TokenUsage  # noqa: E402
 
 failures = []
+# Pin the window: these checks are about the mechanism, not the default.
+mod._PRUNE_KEEP_STEPS = 6
 
 
 def check(label, ok, detail=""):
@@ -134,6 +136,10 @@ grow_pruned = a.model.prompt_chars[-1] - a.model.prompt_chars[keep]
 check("prompt grows without pruning", grow_on > 30000, str(grow_on))
 check("prompt stays bounded with pruning",
       grow_pruned < grow_on / 3, f"{grow_pruned} vs {grow_on}")
+
+check("stub points at variables before re-calling",
+      stubbed and "If you stored the result in a variable"
+      in stubbed[0].observations)
 
 print("3) interpreter variables survive pruning")
 early = [code(f'early = "KEEP-ME-" + "{BIG}"\nprint(len(early))')]

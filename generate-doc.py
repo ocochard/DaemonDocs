@@ -1970,6 +1970,18 @@ def _safe_src_path(path: str) -> Tuple[Optional[str], Optional[str]]:
 _READ_SOURCE_CHAR_CAP = 4000
 
 
+def _repeat_call_hint(call: str) -> str:
+    """Prefix for a tool result the writer already received this stage.
+
+    Canary 3 (2026-12-06) re-ran identical calls up to 10 times, each one a
+    step. The full result is still returned, because the earlier copy may
+    have been elided from context; the hint points at the cheaper habit.
+    """
+    return (f"(Same call as earlier in this stage; the result is unchanged. "
+            f"To reuse it without another step, assign it once, e.g. "
+            f"`src = {call}`, then print slices of `src`.)\n")
+
+
 # Continuation-window budget for read_freebsd_source, per agent stage
 # (draft, each revision, fact-fix; reset in _run_agent). On 2026-12-06
 # the writer took the old "Continue with start_line=N" marker literally
@@ -2018,6 +2030,8 @@ class ReadFreeBSDSource(Tool):
         """Start a fresh continuation budget; called once per agent stage."""
         self._cont_by_file: Dict[str, int] = {}
         self._cont_total = 0
+        self._seen_calls: set = set()
+        self._refused: Dict[Tuple[str, int], int] = {}
 
     def forward(self, path: str, start_line: Optional[int] = None) -> str:
         full, err = _safe_src_path(path)
@@ -2039,14 +2053,24 @@ class ReadFreeBSDSource(Tool):
         lines = content.splitlines(keepends=True)
         total = len(lines)
         if start == 1 and len(content) <= _READ_SOURCE_CHAR_CAP:
-            return f"--- {path} ---\n" + content
+            hint = (_repeat_call_hint(f"read_freebsd_source(path='{path}')")
+                    if (path, 1) in self._seen_calls else "")
+            self._seen_calls.add((path, 1))
+            return hint + f"--- {path} ---\n" + content
         if start > total:
             return (f"Error: start_line={start} is past the end of {path} "
                     f"({total} lines)")
-        if start > 1:
+        call_key = (path, start)
+        repeat = call_key in self._seen_calls
+        if start > 1 and not repeat:
             used_file = self._cont_by_file.get(path, 0)
             if (used_file >= _READ_CONT_PER_FILE
                     or self._cont_total >= _READ_CONT_PER_STAGE):
+                n_ref = self._refused.get(call_key, 0) + 1
+                self._refused[call_key] = n_ref
+                again = (f" This exact call has now been refused {n_ref} "
+                         f"times; repeating it returns this same refusal."
+                         if n_ref > 1 else "")
                 return (f"Read budget reached: {used_file} continuation "
                         f"window(s) of {path} and {self._cont_total} in "
                         f"total this stage (limits {_READ_CONT_PER_FILE} "
@@ -2054,9 +2078,14 @@ class ReadFreeBSDSource(Tool):
                         f"Paging through whole files overflows the context. "
                         f"Call resolve_c_definition(symbol=...) for the one "
                         f"definition you need, or write from what you have "
-                        f"already read.")
+                        f"already read.{again}")
             self._cont_by_file[path] = used_file + 1
             self._cont_total += 1
+        self._seen_calls.add(call_key)
+        hint = (_repeat_call_hint(
+                    f"read_freebsd_source(path='{path}'"
+                    + (f", start_line={start}" if start > 1 else "") + ")")
+                if repeat else "")
 
         # Whole lines only, so a verbatim copy never ends mid-token. A
         # single line longer than the cap is still returned (cut) rather
@@ -2081,7 +2110,7 @@ class ReadFreeBSDSource(Tool):
                      f"paging; to read on only if what you need is below, "
                      f"read_freebsd_source(path='{path}', "
                      f"start_line={end + 1}))")
-        return header + body
+        return hint + header + body
 
     @staticmethod
     def _not_found(path: str, full: str) -> str:
@@ -2926,6 +2955,10 @@ class ResolveCDefinition(Tool):
     }
     output_type = "string"
 
+    def reset_run_state(self) -> None:
+        """Forget this stage's results; called once per agent stage."""
+        self._stage_results = {}
+
     def forward(self, symbol: str, start_file: str = "") -> str:
         """Search for and return the C definition of a symbol.
 
@@ -2935,7 +2968,19 @@ class ResolveCDefinition(Tool):
         version printed inline between walks 2 and 3 and silently missed
         every truncation that began in the fallback walk.
         """
+        key = (symbol, start_file or "")
+        cache = getattr(self, "_stage_results", None)
+        if cache is None:
+            cache = self._stage_results = {}
+        if key in cache:
+            # Same answer, no second 16-45s tree walk; see _repeat_call_hint.
+            call = (f"resolve_c_definition(symbol={symbol!r}"
+                    + (f", start_file={start_file!r}" if start_file else "")
+                    + ")")
+            return _repeat_call_hint(call) + cache[key]
         text, truncated = self._resolve(symbol, start_file)
+        if not truncated:
+            cache[key] = text
         if truncated:
             # Log as well as return: the string goes to the writer, this goes
             # to the chapter log where a human tuning the budget will look.
@@ -3870,7 +3915,10 @@ def build_chapter_prompt(chapter: dict) -> str:
         `resolve_c_definition(symbol=...)` for struct/function lookups.
         If you need to filter the text of a file you've already read,
         do it in Python (e.g., `[l for l in text.splitlines() if "SUBDIR" in l]`),
-        not via shell pipes.
+        not via shell pipes. Older tool outputs are elided from your
+        context after a while; Python variables are not. Assign results
+        you will quote to a variable (`buf_h = resolve_c_definition(symbol="struct buf")`)
+        and print slices of it later instead of calling the tool again.
 
         **No marketing language.** This is a technical reference, not a
         product brochure. Forbidden words and phrases — do NOT use any of
@@ -4814,8 +4862,12 @@ def _warn_on_token_truncation(agent, label: str) -> None:
 #      result instead of a lost chapter: salvage the chapter from the
 #      interpreter's variables, else retry once on fully stubbed memory
 #      with an instruction to call final_answer.
+# 6 was too tight: canary 3 (2026-12-06) re-resolved the same structs up
+# to 9 times once their output was stubbed, and two of three drafts ran
+# out of steps. Prompts were ~20k tokens at 6, so 20 stays far below the
+# 262k window; the read budget caps the growth that caused the overflows.
 _PRUNE_KEEP_STEPS = max(1, int(os.environ.get("DAEMONDOCS_PRUNE_KEEP_STEPS",
-                                              "6")))
+                                              "20")))
 # Observations and code shorter than this stay as-is: stubbing them saves
 # nothing and costs the model a re-read.
 _PRUNE_MIN_CHARS = 800
@@ -4830,8 +4882,9 @@ def _prune_step(step) -> bool:
         first = obs.strip().splitlines()[0][:200] if obs.strip() else ""
         step.observations = (
             f"{first}\n[... {len(obs)} chars of this older tool output "
-            f"elided to keep the context bounded; call the tool again if "
-            f"you still need it]")
+            f"elided to keep the context bounded. If you stored the result "
+            f"in a variable, print that; call the tool again only if you "
+            f"did not]")
         changed = True
     note = ("\n[... {n} chars of this older code elided to keep the "
             "context bounded; any variables it assigned still hold their "
