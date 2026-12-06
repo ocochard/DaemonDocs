@@ -106,6 +106,7 @@ chapters:
     related:
       - "Kernel Core — Structure and Entry Point"
       - "Build System — buildworld and buildkernel"
+      - "ACPI — Namespace, Device Discovery, and Power States"
     output_file: "stand/efi/loader/README.md"
     source_dirs:
       - "stand/efi/loader"
@@ -286,6 +287,7 @@ chapters:
       - "Kernel Core — Structure and Entry Point"
       - "Device Driver Framework — newbus and devclass"
       - "System Calls and Image Activation — Entry, sysent, and exec"
+      - "LinuxKPI — Linux Kernel API Compatibility for Drivers"
     output_file: "sys/kern/README_kld.md"
     source_dirs:
       - "sys/kern"
@@ -981,6 +983,9 @@ chapters:
       - "Interrupt Handling — Threads, Filters, and Dispatch"
       - "NIC Drivers — from if_vr to iflib to if_cxgbe"
       - "CAM — Common Access Method Storage Stack"
+      - "PCI and PCI Express — Enumeration, BARs, MSI, and Bridges"
+      - "ACPI — Namespace, Device Discovery, and Power States"
+      - "LinuxKPI — Linux Kernel API Compatibility for Drivers"
     output_file: "sys/kern/README_driver.md"
     source_dirs:
       - "sys/kern"
@@ -1004,6 +1009,8 @@ chapters:
       - "Device Driver Framework — newbus and devclass"
       - "Process Management — Scheduling and Lifecycle"
       - "Locking Primitives — Mutexes, sx, rmlocks, and Atomics"
+      - "PCI and PCI Express — Enumeration, BARs, MSI, and Bridges"
+      - "ACPI — Namespace, Device Discovery, and Power States"
     output_file: "sys/kern/README_intr.md"
     source_dirs:
       - "sys/kern"
@@ -1029,6 +1036,7 @@ chapters:
       - "Device Driver Framework — newbus and devclass"
       - "Network Stack — Architecture and Packet Flow"
       - "Interrupt Handling — Threads, Filters, and Dispatch"
+      - "PCI and PCI Express — Enumeration, BARs, MSI, and Bridges"
     output_file: "sys/dev/README_nic_drivers.md"
     source_dirs:
       - "sys/dev/vr"
@@ -1080,6 +1088,8 @@ chapters:
       - "Device Driver Framework — newbus and devclass"
       - "NIC Drivers — from if_vr to iflib to if_cxgbe"
       - "mbuf — Network Buffer Allocation and Chaining"
+      - "PCI and PCI Express — Enumeration, BARs, MSI, and Bridges"
+      - "LinuxKPI — Linux Kernel API Compatibility for Drivers"
     output_file: "sys/kern/README_busdma.md"
     source_dirs:
       - "sys/kern"
@@ -1143,6 +1153,7 @@ chapters:
       - "Interrupt Handling — Threads, Filters, and Dispatch"
       - "Locking Primitives — Mutexes, sx, rmlocks, and Atomics"
       - "Device Driver Framework — newbus and devclass"
+      - "LinuxKPI — Linux Kernel API Compatibility for Drivers"
     output_file: "sys/kern/README_defer.md"
     source_dirs:
       - "sys/kern"
@@ -1902,6 +1913,7 @@ chapters:
       - "Device Driver Framework — newbus and devclass"
       - "DMA and busdma — Tags, Maps, and Bounce Buffers"
       - "Sound — pcm Channels, Feeder Chains, and Mixers"
+      - "PCI and PCI Express — Enumeration, BARs, MSI, and Bridges"
     output_file: "sys/dev/usb/README.md"
     source_dirs:
       - "sys/dev/usb"
@@ -1956,3 +1968,189 @@ chapters:
       - "What does xHCI change versus earlier host controllers, and how much of that leaks into the driver-facing KPI?"
       - "How does Thunderbolt's router/NHI model tunnel PCIe, and what security exposure does that create that plain USB does not?"
     mermaid: sequence
+
+  - title: "PCI and PCI Express — Enumeration, BARs, MSI, and Bridges"
+    family: "devices-interrupts"
+    related:
+      - "Device Driver Framework — newbus and devclass"
+      - "Interrupt Handling — Threads, Filters, and Dispatch"
+      - "DMA and busdma — Tags, Maps, and Bounce Buffers"
+      - "ACPI — Namespace, Device Discovery, and Power States"
+    output_file: "sys/dev/pci/README.md"
+    source_dirs:
+      - "sys/dev/pci"
+      - "sys/x86/pci"
+    # pci.c is the bus driver: config-space scan, pci_add_child,
+    # pci_read_bar BAR sizing, pci_add_resources, MSI/MSI-X allocation
+    # and rescan. pci_pci.c is the PCI-PCI bridge (pcib), including the
+    # PCIe native hot-plug path (pcib_probe_hotplug). pci_if.m and
+    # pcib_if.m are the kobj interfaces a child calls up through.
+    # pci_user.c is the /dev/pci ioctl surface pciconf(8) uses. pci_iov.c
+    # is SR-IOV. x86/pci/pci_bus.c is the legacy x86 host bridge and
+    # x86/x86/msi.c is where an MSI vector becomes an x86 interrupt.
+    # pci_host_generic.c is the ECAM host bridge used on arm64.
+    source_files:
+      - "sys/dev/pci/pci.c"
+      - "sys/dev/pci/pcivar.h"
+      - "sys/dev/pci/pcireg.h"
+      - "sys/dev/pci/pci_private.h"
+      - "sys/dev/pci/pci_pci.c"
+      - "sys/dev/pci/pcib_private.h"
+      - "sys/dev/pci/pci_if.m"
+      - "sys/dev/pci/pcib_if.m"
+      - "sys/dev/pci/pci_user.c"
+      - "sys/dev/pci/pci_iov.c"
+      - "sys/dev/pci/pci_host_generic.c"
+      - "sys/x86/pci/pci_bus.c"
+      - "sys/x86/x86/msi.c"
+    focus: >
+      How the kernel finds PCI functions and turns them into newbus
+      children with resources: the config-space scan, BAR sizing and
+      assignment, the bridge hierarchy, and MSI/MSI-X routing. Show what a
+      driver's attach sees, and what the bus did before attach ran.
+    scope_guard: >
+      This chapter owns the PCI bus and bridge drivers: config-space
+      access, enumeration, BAR sizing and resource assignment, bus-number
+      and window management in pcib, PCIe capabilities, native hot-plug,
+      MSI/MSI-X allocation, SR-IOV, and the pciconf(8) ioctl surface. Do
+      NOT re-derive generic newbus attach (Device Driver Framework
+      chapter), interrupt-thread dispatch (Interrupt Handling chapter),
+      or busdma tag/map mechanics (DMA and busdma chapter); reference
+      them. ACPI's role is limited to where _CRS windows and _PRT routing
+      feed pcib (ACPI chapter owns the rest). Thunderbolt tunnelling
+      belongs to the USB and Thunderbolt chapter.
+    key_questions:
+      - "What happens between the bus driver reading a vendor/device ID and a driver's attach running, and where are the BARs sized and assigned?"
+      - "Why does the kernel probe a BAR's size by writing all ones and reading it back, and what goes wrong when firmware left a BAR unassigned or overlapping?"
+      - "How does a PCI-PCI bridge decide its bus-number range and memory windows, and what changes when a device is hot-plugged behind it?"
+      - "How does an MSI or MSI-X message turn into an interrupt handler call on x86, and why can a driver ask for fewer vectors than it wanted?"
+      - "What does a driver gain from pci_enable_busmaster and pci_find_cap, and what breaks if it skips them?"
+    mermaid: sequence
+
+  - title: "ACPI — Namespace, Device Discovery, and Power States"
+    family: "devices-interrupts"
+    related:
+      - "Device Driver Framework — newbus and devclass"
+      - "PCI and PCI Express — Enumeration, BARs, MSI, and Bridges"
+      - "Interrupt Handling — Threads, Filters, and Dispatch"
+      - "Boot Process — UEFI Bootloader to Kernel Handoff"
+    output_file: "sys/dev/acpica/README.md"
+    source_dirs:
+      - "sys/dev/acpica"
+      - "sys/dev/acpica/Osd"
+      - "sys/contrib/dev/acpica/include"
+    # acpi.c is the acpi0 bus: namespace walk (acpi_probe_children /
+    # acpi_probe_child), resource handling hooks, and the sleep state
+    # machine (acpi_EnterSleepStatePrep / acpi_EnterSleepState).
+    # acpi_resource.c turns _CRS into newbus resources. Osd/ is the OS
+    # services layer FreeBSD supplies to the vendor ACPICA interpreter
+    # (interrupts, scheduling, locks, port/memory access). acpi_ec.c is the
+    # embedded controller, acpi_cpu.c the C-state driver, acpi_powerres.c
+    # power resources, acpi_spmc.c the s2idle (low-power S0) path.
+    # acpi_pcib_acpi.c is where the PCI host bridge is discovered through
+    # ACPI. acpixf.h is the ACPICA API FreeBSD calls into. madt.c and
+    # acpi_wakeup.c are the x86/amd64 MADT parser and resume trampoline.
+    source_files:
+      - "sys/dev/acpica/acpi.c"
+      - "sys/dev/acpica/acpivar.h"
+      - "sys/dev/acpica/acpi_if.m"
+      - "sys/dev/acpica/acpi_resource.c"
+      - "sys/dev/acpica/Osd/OsdInterrupt.c"
+      - "sys/dev/acpica/Osd/OsdSchedule.c"
+      - "sys/dev/acpica/Osd/OsdSynch.c"
+      - "sys/dev/acpica/acpi_ec.c"
+      - "sys/dev/acpica/acpi_cpu.c"
+      - "sys/dev/acpica/acpi_powerres.c"
+      - "sys/dev/acpica/acpi_spmc.c"
+      - "sys/dev/acpica/acpi_pcib_acpi.c"
+      - "sys/contrib/dev/acpica/include/acpixf.h"
+      - "sys/x86/acpica/madt.c"
+      - "sys/amd64/acpica/acpi_wakeup.c"
+    focus: >
+      ACPI as two layers: the vendor ACPICA interpreter that parses tables
+      and executes AML, and FreeBSD's acpi0 bus that walks the namespace
+      and turns ACPI objects into newbus devices. Cover how firmware
+      describes devices and their resources, how the OS services layer
+      lets AML run inside the kernel, and how sleep states are entered
+      and left.
+    scope_guard: >
+      This chapter owns the ACPI subsystem: table discovery, the ACPICA
+      interpreter boundary and the Osd services layer, namespace walking
+      and device creation, _CRS resource translation, GPEs and the SCI,
+      the embedded controller, CPU idle states, power resources, and
+      S3/s2idle suspend and resume. Do NOT re-derive newbus attach
+      (Device Driver Framework chapter) or PCI enumeration and BAR
+      assignment (PCI chapter); stop at the point where ACPI hands the
+      host bridge its windows and routing. Do NOT explain ACPICA's
+      internal parser or AML opcode execution beyond the API FreeBSD
+      calls. UEFI handoff of the RSDP belongs to the Boot Process chapter.
+    key_questions:
+      - "How does the kernel get from the RSDP to an acpi0 bus with child devices, and which ACPI objects become newbus devices?"
+      - "Why does FreeBSD keep ACPICA as an unmodified vendor interpreter, and what must the Osd layer provide for AML to run inside the kernel?"
+      - "How is a device's _CRS turned into IRQ, I/O-port and memory resources, and what happens when firmware's description is wrong?"
+      - "What is the SCI, how are GPEs dispatched, and why does the embedded controller need its own driver and locking?"
+      - "What steps does acpi_EnterSleepState take for S3, and how does s2idle (acpi_spmc) differ in what the hardware and drivers must do?"
+    mermaid: state
+
+  - title: "LinuxKPI — Linux Kernel API Compatibility for Drivers"
+    family: "devices-interrupts"
+    related:
+      - "Device Driver Framework — newbus and devclass"
+      - "PCI and PCI Express — Enumeration, BARs, MSI, and Bridges"
+      - "Kernel Modules and the Linker — KLD, SYSINIT, and linker sets"
+      - "Callouts, Taskqueues, and Kernel Time — Deferred Execution"
+      - "Locking Primitives — Mutexes, sx, rmlocks, and Atomics"
+    output_file: "sys/compat/linuxkpi/README.md"
+    source_dirs:
+      - "sys/compat/linuxkpi/common/src"
+      - "sys/compat/linuxkpi/common/include/linux"
+    # module.h maps module_init onto SYSINIT. linux_pci.c bridges a Linux
+    # struct pci_driver onto a newbus driver (lkpi_pci_register_driver,
+    # linux_pci_attach_device). linux_compat.c is the core: character
+    # device and file-operation emulation, mmap, and module setup.
+    # linux_current.c attaches a task_struct to a FreeBSD thread
+    # (td_lkpi_task). linux_slab.c is kmalloc/kmem_cache on malloc(9)
+    # and UMA. linux_work.c is workqueues on taskqueue(9).
+    # linux_schedule.c is wait queues and sleep. linux_rcu.c is RCU on
+    # ck_epoch. linux_firmware.c is request_firmware on firmware(9).
+    # linux_80211.c is the wireless shim (mac80211 onto net80211); list it
+    # but keep it to one section, it is 10k lines.
+    source_files:
+      - "sys/compat/linuxkpi/common/include/linux/module.h"
+      - "sys/compat/linuxkpi/common/src/linux_pci.c"
+      - "sys/compat/linuxkpi/common/include/linux/pci.h"
+      - "sys/compat/linuxkpi/common/src/linux_compat.c"
+      - "sys/compat/linuxkpi/common/include/linux/device.h"
+      - "sys/compat/linuxkpi/common/src/linux_current.c"
+      - "sys/compat/linuxkpi/common/include/linux/sched.h"
+      - "sys/compat/linuxkpi/common/src/linux_slab.c"
+      - "sys/compat/linuxkpi/common/src/linux_work.c"
+      - "sys/compat/linuxkpi/common/src/linux_schedule.c"
+      - "sys/compat/linuxkpi/common/include/linux/wait.h"
+      - "sys/compat/linuxkpi/common/src/linux_rcu.c"
+      - "sys/compat/linuxkpi/common/src/linux_firmware.c"
+      - "sys/compat/linuxkpi/common/src/linux_80211.c"
+      - "sys/modules/linuxkpi/Makefile"
+    focus: >
+      How FreeBSD runs Linux drivers (drm-kmod graphics, iwlwifi, mt76,
+      mlx5) mostly unmodified: Linux kernel APIs implemented as headers and
+      shims over native KPIs. For each major API family, show which
+      FreeBSD primitive backs it and where the semantics do not line up.
+    scope_guard: >
+      This chapter owns the LinuxKPI shim layer in sys/compat/linuxkpi:
+      how Linux driver APIs (module init, PCI driver registration, device
+      model, task_struct, kmalloc, workqueues, wait queues, RCU, firmware
+      loading, mac80211) map onto FreeBSD KPIs. It is NOT the Linux binary
+      compatibility layer (sys/compat/linux, the linuxulator that runs
+      Linux user-space binaries); say so explicitly and do not describe
+      Linux syscall translation. Do NOT re-derive newbus, taskqueue(9),
+      UMA or epoch internals; reference their chapters. Do NOT document
+      individual drivers that consume LinuxKPI beyond one example of a
+      call path.
+    key_questions:
+      - "How does a Linux pci_driver end up as a FreeBSD newbus driver, and why do DRM drivers attach under vgapci instead of pci?"
+      - "Which FreeBSD primitive backs each of kmalloc, workqueues, wait queues and RCU, and where do their semantics differ from Linux?"
+      - "How does LinuxKPI give a FreeBSD thread a Linux task_struct, and when is it created and freed?"
+      - "Why is LinuxKPI mostly headers and inline functions, and what does that mean for KBI stability across FreeBSD releases?"
+      - "How is LinuxKPI different from the Linux binary compatibility layer in sys/compat/linux?"
+    mermaid: flowchart
