@@ -436,6 +436,15 @@ def install_hang_detector() -> None:
 # behaviour if a chapter turns out to need it.
 WRITER_MAX_TOKENS = int(os.environ.get("DAEMONDOCS_WRITER_MAX_TOKENS", "16384"))
 
+# Cap for the one step smolagents forces when max_steps runs out
+# (provide_final_answer). That step must hold the reasoning AND the whole
+# chapter in one generation, and on the Qwen4-35B-A3B canaries
+# (2026-12-06) it hit 16384 twice and shipped a draft cut mid-stream.
+# Only that step gets the larger cap, so ordinary steps keep the
+# runaway insurance above. 0 means "same as WRITER_MAX_TOKENS".
+WRITER_FINAL_MAX_TOKENS = int(os.environ.get(
+    "DAEMONDOCS_WRITER_FINAL_MAX_TOKENS", "40960"))
+
 # Whether the WRITER gets the model's reasoning channel. Default ON.
 #
 # Disabling it looks like an obvious win per-call — 3x faster, and the
@@ -4472,6 +4481,34 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
     ).lstrip()
 
 
+# Revision and fact-fix used to require the writer to re-emit the whole
+# chapter in one final_answer. On the Qwen4-35B-A3B canaries
+# (2026-12-06) long chapters (1000+ lines, ~15-20k tokens) did not fit in
+# one step's 16384-token cap: ch41's revision emitted
+# `chapter = """placeholder"""`, ch11's revision 2 was a stub, ch36 hit
+# the cap five times in three revisions. The draft is now preloaded as the
+# interpreter variable `draft` (see _run_agent's `variables`), and the
+# writer edits it in place, so each step outputs only the changed text.
+# Kept at column 0: it is interpolated into dedented templates.
+_EDIT_DRAFT_IN_PLACE = """\
+## How to apply your edits
+
+The current chapter is already loaded in your Python interpreter as the
+string variable `draft`. Do NOT retype the chapter: a whole chapter does
+not fit in one step's output, and retyping it is how revisions get cut
+off and lost. Edit `draft` in place, a few fixes per step:
+
+    old = "the exact sentence or phrase to change"
+    assert old in draft
+    draft = draft.replace(old, "the corrected sentence or phrase")
+
+To rewrite one section, splice just that section: find its heading with
+`draft.index("## Heading")` and the next heading after it, and rebuild
+only the text between them. Always `assert old in draft` before a
+replace, so a fix that silently matches nothing is caught. When every
+issue is fixed, call `final_answer(draft)`."""
+
+
 def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
     """Build the revision prompt for the writer agent to fix issues."""
     # Dedent first, then fill: see "Indentation gymnastics" in
@@ -4515,20 +4552,20 @@ def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
         ## Step Budget
 
         You have a hard step limit. Each tool call costs a step, and if
-        you run out before emitting the corrected chapter via
-        `final_answer(...)`, your work is discarded and the unrevised
-        draft is kept. A typical revision should need 0–3 source-tree
-        lookups. Spend your steps on writing, not on browsing.
+        you run out before calling `final_answer(draft)`, your work is
+        discarded and the unrevised draft is kept. A typical revision
+        should need 0–3 source-tree lookups. Spend your steps on editing,
+        not on browsing.
+
+        {edit_in_place}
 
         ## Output
 
-        Output ONLY the complete corrected Markdown via `final_answer(...)`.
-        No preamble, no explanation of changes, no diff. The reader should
-        not see the review process, only the final polished chapter.
-        IMPORTANT: emit the FULL chapter text — every section, including
-        the parts you didn't change. Truncating the chapter is worse than
-        leaving the original issues in.
-    """).format(title=chapter['title'], review=review, draft=draft).lstrip()
+        `final_answer(draft)` with the edited chapter. No preamble, no
+        explanation of changes, no diff. The reader should not see the
+        review process, only the final polished chapter.
+    """).format(title=chapter['title'], review=review, draft=draft,
+                edit_in_place=_EDIT_DRAFT_IN_PLACE).lstrip()
 
 
 # ---------------------------------------------------------------------------
@@ -4926,6 +4963,102 @@ def _prune_old_steps(memory_step, agent=None, keep: Optional[int] = None) -> int
     return changed
 
 
+# Step-aware pacing. Four canaries on the Qwen4-35B-A3B MoE (2026-12-06):
+# the writer researched until max_steps forced it to stop, then tried to
+# write the whole chapter in that one forced step, and three of three
+# drafts were truncated or stubs (the 27B dense drafted the same chapters
+# in ~42 tool calls). The fix is to say when to move on: one line added
+# to the step observation at 60% and 85% of the step budget.
+_PACE_SOFT_FRACTION = 0.6
+_PACE_HARD_FRACTION = 0.85
+
+
+def _pace_steps(max_steps: int) -> Tuple[int, int]:
+    soft = max(1, int(max_steps * _PACE_SOFT_FRACTION))
+    hard = max(soft + 1, int(max_steps * _PACE_HARD_FRACTION))
+    return soft, min(hard, max(max_steps - 1, soft + 1))
+
+
+def _pace_writer(memory_step, agent=None) -> Optional[str]:
+    """Step callback: nudge the writer from research to writing.
+
+    Returns the note it added (for tests), or None.
+    """
+    if agent is None or not hasattr(memory_step, "observations"):
+        return None
+    n = getattr(memory_step, "step_number", None)
+    max_steps = getattr(agent, "max_steps", None)
+    if not isinstance(n, int) or not isinstance(max_steps, int):
+        return None
+    soft, hard = _pace_steps(max_steps)
+    if n == soft:
+        note = (f"[pacing] You have used {n} of {max_steps} steps. Stop "
+                f"researching now and write. Build the chapter in `content` "
+                f"section by section over the next few steps (assign each "
+                f"section to a variable, then join them), and call "
+                f"final_answer(content) well before step {max_steps}. Do "
+                f"not leave the writing for the last step: one step cannot "
+                f"hold the whole chapter.")
+    elif n == hard:
+        note = (f"[pacing] {n} of {max_steps} steps used. Call "
+                f"final_answer(content) within the next "
+                f"{max(1, max_steps - n - 2)} step(s) with the chapter as it "
+                f"stands. If a section is still missing, write it as a short "
+                f"paragraph from what you already know; do no more research.")
+    else:
+        return None
+    memory_step.observations = ((memory_step.observations or "").rstrip()
+                                + "\n\n" + note)
+    print(f"  [pacing] step {n}/{max_steps}: nudge added", flush=True)
+    return note
+
+
+def _pace_reviewer(memory_step, agent=None) -> Optional[str]:
+    """Step callback: ask the reviewer for its verdict before the cap.
+
+    Canary 4 ch36: the reviewer hit max_steps=5, and the forced answer
+    came back without every criterion, which the gate counts as FAIL.
+    """
+    if agent is None or not hasattr(memory_step, "observations"):
+        return None
+    n = getattr(memory_step, "step_number", None)
+    max_steps = getattr(agent, "max_steps", None)
+    if not isinstance(n, int) or not isinstance(max_steps, int):
+        return None
+    if n != max_steps - 1:
+        return None
+    note = (f"[pacing] Step {n} of {max_steps}: call final_answer(...) with "
+            f"the JSON verdict in your next step, including every criterion "
+            f"key.")
+    memory_step.observations = ((memory_step.observations or "").rstrip()
+                                + "\n\n" + note)
+    return note
+
+
+def _raise_final_answer_cap(agent, cap: int) -> None:
+    """Give smolagents' forced final-answer step a larger max_tokens.
+
+    provide_final_answer() calls model.generate(), which reads max_tokens
+    from model.kwargs; swap it in for that call only.
+    """
+    if cap <= 0:
+        return
+    original = agent.provide_final_answer
+
+    def provide_final_answer(task, *args, **kwargs):
+        kw = getattr(agent.model, "kwargs", None)
+        old = kw.get("max_tokens") if isinstance(kw, dict) else None
+        if old:
+            kw["max_tokens"] = max(old, cap)
+        try:
+            return original(task, *args, **kwargs)
+        finally:
+            if old:
+                kw["max_tokens"] = old
+
+    agent.provide_final_answer = provide_final_answer
+
+
 def _is_context_overflow(exc: BaseException) -> bool:
     """True if `exc` (or anything it wraps) is a context-size rejection."""
     seen = 0
@@ -4994,7 +5127,8 @@ def _recover_from_context_overflow(agent, label: str, exc: BaseException):
 
 
 def _run_agent(agent, label: str, prompt: str,
-               stats: Optional[dict] = None) -> str:
+               stats: Optional[dict] = None,
+               variables: Optional[dict] = None) -> str:
     """Run an agent and warn if it hit its step cap.
 
     Hitting the cap usually means the model ran out of room to produce
@@ -5019,6 +5153,14 @@ def _run_agent(agent, label: str, prompt: str,
     # Fresh interpreter variables per stage — see _reset_executor_state for
     # the stale-`content` failure this prevents.
     _reset_executor_state(agent)
+    # Preload variables (e.g. `draft` for revision and fact-fix) straight
+    # into the interpreter. Not via run(additional_args=...): smolagents
+    # appends str(additional_args) to the task text, which would paste a
+    # whole chapter into the prompt a second time.
+    if variables:
+        state = getattr(getattr(agent, "python_executor", None), "state", None)
+        if isinstance(state, dict):
+            state.update(variables)
     # Name the phase for the hang detector. Without this every agent stage
     # runs under the stale label from whatever ran last ("startup" on the
     # initial draft), so a dump misattributes the stall. agent.run() is a
@@ -5102,7 +5244,7 @@ def create_writer_agent(index: TfidfIndex):
         extra_body={"chat_template_kwargs": {"enable_thinking": WRITER_THINKING}},
     )
 
-    return CodeAgent(
+    agent = CodeAgent(
         tools=[
             ReadFreeBSDSource(),
             SearchBooks(index),
@@ -5121,7 +5263,7 @@ def create_writer_agent(index: TfidfIndex):
         additional_authorized_imports=["re", "json"],
         # Keeps memory bounded across up to 80 steps — see the
         # "Context-overflow guards" block above _run_agent.
-        step_callbacks=[_prune_old_steps],
+        step_callbacks=[_prune_old_steps, _pace_writer],
         # 40 was too low for wide-scope networking chapters: the IP Layer
         # chapter (10 source files across sys/netinet, sys/netinet6,
         # sys/net/route) hit max_steps in *both* the draft and fact-fix
@@ -5147,6 +5289,10 @@ def create_writer_agent(index: TfidfIndex):
         #      shows real activity instead of multi-minute silences.
         stream_outputs=True,
     )
+    # The forced final-answer step gets a larger cap than ordinary steps;
+    # see WRITER_FINAL_MAX_TOKENS.
+    _raise_final_answer_cap(agent, WRITER_FINAL_MAX_TOKENS)
+    return agent
 
 
 def create_reviewer_agent(index: TfidfIndex):
@@ -5177,7 +5323,7 @@ def create_reviewer_agent(index: TfidfIndex):
         ],
         model=model,
         additional_authorized_imports=["json", "re"],
-        step_callbacks=[_prune_old_steps],
+        step_callbacks=[_prune_old_steps, _pace_reviewer],
         # 15 was generous and turned into a foot-gun: ch11 review pass 3
         # on 2026-05-03 burned 1h+ of fw on a single step that produced
         # 121K tokens of thinking with no parsed code, then ran into
@@ -5652,7 +5798,8 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
         try:
             revision_prompt = build_revision_prompt(chapter, draft, review_raw)
             new_draft = _run_agent(writer, f"revision {revision}",
-                                   revision_prompt, stats=stats)
+                                   revision_prompt, stats=stats,
+                                   variables={"draft": draft})
         except Exception as e:
             print(f"  ✗ revision {revision} failed: {e}")
             break
@@ -5749,7 +5896,7 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
         try:
             fact_prompt = _build_fact_check_prompt(chapter, draft, facts)
             new_draft = _run_agent(writer, "fact-fix", fact_prompt,
-                                   stats=stats)
+                                   stats=stats, variables={"draft": draft})
             if _looks_like_stub(new_draft):
                 # Hit max_steps before producing prose, or drifted into
                 # returning a status string. ONE retry with an explicit
@@ -5783,11 +5930,11 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
                     + "summary of your edits, or ran out of steps before\n"
                     + "returning prose. Neither works.\n\n"
                     + "Do this instead, exactly:\n"
-                    + "1. Build the COMPLETE corrected chapter as a\n"
-                    + "   Python string variable (call it `content`) —\n"
-                    + "   the whole document, not just the fixed parts\n"
-                    + "   and not a description of what you changed.\n"
-                    + "2. Call `final_answer(content)`. Its return value\n"
+                    + "1. The chapter is in the Python variable `draft`.\n"
+                    + "   Apply each fix with `draft = draft.replace(old,\n"
+                    + "   new)` (assert old in draft first). Do not\n"
+                    + "   retype the chapter or describe your changes.\n"
+                    + "2. Call `final_answer(draft)`. Its return value\n"
                     + "   IS the chapter; it must be the full Markdown\n"
                     + "   body starting with `# " + chapter['title'] + "`.\n"
                     + "3. Do NOT call open(), Path.write_text, or any\n"
@@ -5798,7 +5945,8 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
                 try:
                     retry_draft = _run_agent(writer, "fact-fix-retry",
                                              fact_retry_prompt,
-                                             stats=stats)
+                                             stats=stats,
+                                             variables={"draft": draft})
                 except Exception as e:
                     print(f"  ✗ fact-fix retry failed: {e}")
                     retry_draft = ""
@@ -8563,11 +8711,25 @@ def _verify_malloc_tags(tags: List[str], src_root: str) -> List[str]:
     # `pattern_template` is the Python re re-scan; `shape_grep` is the
     # BSD-grep stage-2 filter that keeps only candidate macro lines so
     # the 1 MB output cap holds them.
-    return _verify_with_cache(
+    missing = _verify_with_cache(
         "malloc", tags, src_root,
         pattern_template=r"MALLOC_(?:DEFINE|DECLARE)\s*\(\s*({alt})\b",
         shape_grep=r"MALLOC_(DEFINE|DECLARE)\(",
     )
+    if not missing:
+        return missing
+    # `M_FOO` is also the spelling of ~8.8k ordinary macros in sys/ (mbuf
+    # flags such as M_EXTPG, M_COPYFLAGS, M_PROTO11; masks; options), and
+    # the hand-kept _MALLOC_TAG_IGNORE list cannot keep up. Canary 5
+    # (2026-12-06) failed ch36's Accuracy on four real mbuf flags reported
+    # as "missing tags". A token that is #defined somewhere is a real
+    # symbol, whatever it is, so it is not reported.
+    defined = set(missing) - set(_verify_with_cache(
+        "mdefine", missing, src_root,
+        pattern_template=r"#\s*define\s+({alt})\b",
+        shape_grep=r"define[[:space:]]+M_",
+    ))
+    return [t for t in missing if t not in defined]
 
 
 # --- Sysctl OID paths (graph-backed, optional) -----------------------------
@@ -10682,16 +10844,16 @@ def _build_fact_check_prompt(chapter: dict, draft: str, facts: dict) -> str:
         ## Step Budget
 
         You have a hard step limit. Each tool call costs a step, and if
-        you run out before emitting the corrected chapter via
-        `final_answer(...)`, your work is discarded and the unfixed draft
-        is kept (with hallucinations still in it). Keep lookups
-        surgical.
+        you run out before calling `final_answer(draft)`, your work is
+        discarded and the unfixed draft is kept (with hallucinations
+        still in it). Keep lookups surgical.
+
+{_EDIT_DRAFT_IN_PLACE}
 
         ## Output
 
-        Output ONLY the complete corrected Markdown via `final_answer(...)`.
-        No preamble, no explanation of changes, no diff. Emit the FULL
-        chapter — every section, including parts you didn't change.
+        `final_answer(draft)` with the corrected chapter. No preamble, no
+        explanation of changes, no diff.
     """).lstrip()
 
 
