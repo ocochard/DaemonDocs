@@ -8862,10 +8862,19 @@ _DTRACE_PROBE_RE = re.compile(
 )
 
 
+# Template spellings of a probe, not a probe: `provider:::name` (how
+# dtrace(1) syntax is explained; ch29, 2026-12-07) and `foo:::bar`.
+_DTRACE_PLACEHOLDER_WORDS = frozenset({
+    "provider", "module", "function", "name", "probe", "foo", "bar",
+})
+
+
 def _extract_dtrace_probes(text: str) -> List[Tuple[str, str]]:
     """Extract claimed DTrace SDT probes as (provider, name) tuples."""
     return list({
         (m.group(1), m.group(2)) for m in _DTRACE_PROBE_RE.finditer(text)
+        if not (m.group(1) in _DTRACE_PLACEHOLDER_WORDS
+                and m.group(2) in _DTRACE_PLACEHOLDER_WORDS)
     })
 
 
@@ -10663,6 +10672,15 @@ def _extract_struct_field_claims(
         for m in _MEMBER_ACCESS_TIGHT_RE.finditer(prose):
             var, field = m.group(1), m.group(2)
             if var not in known:
+                continue
+            # Prose claims are the arrow form only. `NAME.FIELD` in prose
+            # is how jail parameters (`cpuset.id`, `children.max`),
+            # sysctls and loader tunables are written, and ch29 (full
+            # regen, 2026-12-07) was flagged for `struct cpuset->id`
+            # from the jail parameter `cpuset.id`. Inside C code blocks
+            # the dot form still counts (Stage 1), where it really is a
+            # member access.
+            if "->" not in m.group(0):
                 continue
             # File-extension collision: `bootinfo.c`, `bootinfo.h`,
             # `bootinfo.S` etc. look syntactically like `var.field`
