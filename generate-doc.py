@@ -4481,6 +4481,143 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
     ).lstrip()
 
 
+# --- Pre-review gloss pass -------------------------------------------------
+#
+# Full regen, 2026-12-07: accessibility (unglossed jargon) was the last
+# failing criterion in 11 of the first 15 unapproved chapters. The
+# reviewer is handed the deterministic "Undefined Terms Detected" list
+# and must FAIL on it; the writer then fixed a few terms per round and
+# the reviewer found the next few, so chapters ran out of rounds at 7/8.
+# The pipeline already knows the list, so it gets fixed first: before
+# each review, one short writer stage glosses every detected term in
+# place. Accepted only if it is not a stub, did not shrink the chapter,
+# and lowered the detector count; otherwise the draft is kept as-is.
+_GLOSS_PASS_MAX_STEPS = 16
+_GLOSS_PASS_MIN_KEEP_RATIO = 0.97
+
+
+def _undefined_terms(draft: str) -> Tuple[List[str], List[str]]:
+    """The same two scans build_review_prompt hands the reviewer."""
+    return _extract_unglossed_jargon(draft), _extract_unexpanded_acronyms(draft)
+
+
+def _first_prose_snippet(draft: str, term: str) -> Optional[str]:
+    """A verbatim, unique snippet of `draft` around `term`'s first prose use.
+
+    The first live gloss pass (ch24, 2026-12-07) spent 8 of its 12 steps
+    writing code to find first prose uses, re-implementing the detector's
+    masking, and made no edit. The detector already knows the spot: this
+    recomputes it from the same nav-stripped, fence-masked text, skips
+    headings, and widens the window until the snippet occurs once in the
+    draft, so `draft.replace(snippet, ...)` hits exactly that place.
+    """
+    stripped = _strip_existing_nav_block(draft)
+    prose = _mask_fenced_blocks(stripped)  # offset-preserving
+    pat = (_term_pattern(term) if term in _JARGON_TERMS
+           else re.compile(r"\b" + re.escape(term) + r"\b"))
+    for m in pat.finditer(prose):
+        line_start = prose.rfind("\n", 0, m.start()) + 1
+        if prose.startswith("#", line_start):
+            continue  # headings are not glossed
+        line_end = prose.find("\n", m.end())
+        line_end = len(prose) if line_end < 0 else line_end
+        for width in (40, 80, 140, 220):
+            a = max(line_start, m.start() - width)
+            b = min(line_end, m.end() + width)
+            snippet = stripped[a:b]
+            if draft.count(snippet) == 1:
+                return snippet
+        return None
+    return None
+
+
+def build_gloss_prompt(chapter: dict, draft: str, unglossed: List[str],
+                       unexpanded: List[str]) -> str:
+    """Writer prompt for the pre-review gloss pass."""
+    def _item(t: str) -> str:
+        snip = _first_prose_snippet(draft, t)
+        if snip is None:
+            return f"- `{t}` (locate its first prose use yourself)"
+        return f"- `{t}`; its first prose use is in this exact text:\n  {snip!r}"
+
+    lines = []
+    if unglossed:
+        lines.append("Jargon used without a gloss on first use:")
+        lines += [_item(t) for t in unglossed]
+    if unexpanded:
+        lines.append("Acronyms used repeatedly but never expanded:")
+        lines += [_item(a) for a in unexpanded]
+    terms = "\n".join(lines)
+    return textwrap.dedent("""\
+        You are polishing a chapter of "FreeBSD Internals" before review.
+        A deterministic scan found these terms used in prose with no
+        definition where they first appear:
+
+        {terms}
+
+        ## Your task
+
+        For EACH term above, add a short definition at its FIRST use in
+        prose (not inside a code block, a heading, or a link label):
+
+        - jargon: one clause right after the term, e.g.
+          `KVM (the kernel's virtual address space)`;
+        - acronyms: the expansion right after the first use, e.g.
+          `TSO (TCP Segmentation Offload)`.
+
+        The location of each first use is given above as an exact Python
+        string. Do NOT write code to search the draft. For each term:
+
+            old = <that exact string, copied as given>
+            assert old in draft
+            draft = draft.replace(old, <the same text with the gloss
+                                        inserted right after the term>)
+
+        Do several terms per step; the whole task should take 2-4 steps.
+        Use only definitions you are certain are correct for FreeBSD; a
+        wrong gloss is worse than none, so skip a term you are unsure of
+        rather than guess. Change nothing else: no rewording, no new
+        sections, no deleted text.
+
+        {edit_in_place}
+
+        Chapter: {title}
+    """).format(terms=terms, edit_in_place=_EDIT_DRAFT_IN_PLACE,
+                title=chapter["title"]).lstrip()
+
+
+def _gloss_pass(writer, chapter: dict, draft: str, label: str,
+                stats: Optional[dict] = None) -> str:
+    """Gloss the detector's terms before a review; return the draft to use."""
+    unglossed, unexpanded = _undefined_terms(draft)
+    before = len(unglossed) + len(unexpanded)
+    if not before:
+        return draft
+    shown = ", ".join((unglossed + unexpanded)[:12])
+    print(f"  [gloss {label}] {before} undefined term(s): {shown}")
+    try:
+        new = _run_agent(writer, f"gloss {label}",
+                         build_gloss_prompt(chapter, draft, unglossed,
+                                            unexpanded),
+                         stats=stats, variables={"draft": draft},
+                         max_steps=_GLOSS_PASS_MAX_STEPS)
+    except Exception as e:
+        print(f"  ✗ gloss {label} failed: {e}; keeping the draft")
+        return draft
+    if (not new or _looks_like_stub(new)
+            or len(new) < _GLOSS_PASS_MIN_KEEP_RATIO * len(draft)):
+        print(f"  ⚠ gloss {label}: output is a stub or lost text — "
+              f"keeping the draft")
+        return draft
+    after = sum(len(x) for x in _undefined_terms(new))
+    if after >= before:
+        print(f"  ⚠ gloss {label}: no progress ({before} -> {after}) — "
+              f"keeping the draft")
+        return draft
+    print(f"  [gloss {label}] {before} -> {after} undefined term(s)")
+    return new
+
+
 # Revision and fact-fix used to require the writer to re-emit the whole
 # chapter in one final_answer. On the Qwen4-35B-A3B canaries
 # (2026-12-06) long chapters (1000+ lines, ~15-20k tokens) did not fit in
@@ -5128,7 +5265,8 @@ def _recover_from_context_overflow(agent, label: str, exc: BaseException):
 
 def _run_agent(agent, label: str, prompt: str,
                stats: Optional[dict] = None,
-               variables: Optional[dict] = None) -> str:
+               variables: Optional[dict] = None,
+               max_steps: Optional[int] = None) -> str:
     """Run an agent and warn if it hit its step cap.
 
     Hitting the cap usually means the model ran out of room to produce
@@ -5170,13 +5308,15 @@ def _run_agent(agent, label: str, prompt: str,
     # multi-minute LLM latency from tripping it.
     with heartbeat(f"agent:{label}"):
         try:
-            result = agent.run(prompt)
+            result = (agent.run(prompt, max_steps=max_steps) if max_steps
+                      else agent.run(prompt))
         except Exception as exc:
             if not _is_context_overflow(exc):
                 raise
             result = _recover_from_context_overflow(agent, label, exc)
     if _hit_max_steps(agent):
-        print(f"  ⚠ {label}: hit max_steps={getattr(agent, 'max_steps', '?')}"
+        cap = max_steps or getattr(agent, 'max_steps', '?')
+        print(f"  ⚠ {label}: hit max_steps={cap}"
               f" — output may be truncated")
     _warn_on_token_truncation(agent, label)
     if stats is not None:
@@ -5713,6 +5853,8 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
     # BEFORE it, i.e. a score belonging to a different text.
     while max_revisions > 0 and revision <= max_revisions:
         revision += 1
+        # Fix the jargon the reviewer is about to be told to FAIL on.
+        draft = _gloss_pass(writer, chapter, draft, str(revision), stats)
         print(f"  [review {revision}] evaluating draft ...")
 
         try:
