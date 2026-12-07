@@ -6032,6 +6032,10 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
             facts = fact_check_draft(
                 draft, SRC_ROOT,
                 extra_search_dirs=chapter.get("extra_search_dirs"),
+                # A chapter that lives in a subdirectory names that
+                # subdirectory's children bare; only the root chapter
+                # makes top-level directory claims.
+                bare_dirs_relative="/" in chapter.get("output_file", ""),
             )
     except Exception as e:
         print(f"  ✗ fact-check failed: {type(e).__name__}: {e} — "
@@ -6154,6 +6158,8 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
                     recheck = fact_check_draft(
                         draft, SRC_ROOT,
                         extra_search_dirs=chapter.get("extra_search_dirs"),
+                        bare_dirs_relative="/" in chapter.get(
+                            "output_file", ""),
                     )
             except Exception as e:
                 print(f"  ✗ fact-recheck failed: {type(e).__name__}: {e}")
@@ -7949,7 +7955,78 @@ def _extract_fenced_function_defs(text: str) -> List[str]:
     return _filter_known_noise(list(found))
 
 
-def _verify_file_paths(paths: List[str], src_root: str) -> List[str]:
+# Path claims that are right but cannot be checked as a src-tree path.
+# Each class cost real chapters a banner, or worse, during the full regen
+# of 2026-12-07; fact-fix "corrected" ch4's real tools/build/ directories.
+#   - placeholders: `FOO/BAR`, the `FOO` of WITH_FOO / MK_FOO;
+#   - `machine` alone: the per-arch include alias (machine/foo.h already
+#     resolves below);
+#   - GEOM provider names under /dev: `part/da0p2`, `label/gpt/da0p2`;
+#   - freebsd-doc sources: `books/arch-handbook/vm/_index.adoc`;
+#   - one-segment names written relative to the directory under
+#     discussion: `crypto/`'s `README`, `tools/build/`'s `cross-build/`.
+#     Accepted only if some file or directory of that name exists in the
+#     tree; a one-segment claim names no location, so this is the most it
+#     can be checked against.
+_PLACEHOLDER_SEGMENTS = frozenset({
+    "FOO", "BAR", "BAZ", "QUX", "XXX", "YYY", "foo", "bar", "baz", "qux",
+})
+_GEOM_PROVIDER_PREFIXES = frozenset({
+    "label", "gpt", "gptid", "diskid", "part", "mirror", "stripe", "raid",
+    "raid3", "concat", "ufsid", "multipath",
+})
+_DISK_DEVICE_RE = re.compile(
+    r"(?:a?da|nda|nvd|md|vtbd|mmcsd|cd|mfid|xbd)\d+(?:[ps]\d+[a-h]?)*"
+    r"(?:\.(?:eli|nop|journal))?")
+_TREE_BASENAMES: Dict[str, Tuple[set, set]] = {}
+
+
+def _tree_basenames(src_root: str) -> Tuple[set, set]:
+    """(file names, directory names) anywhere in the tree, cached per root."""
+    names = _TREE_BASENAMES.get(src_root)
+    if names is None:
+        file_names, dir_names = set(), set()
+        for _root, dirs, files in os.walk(src_root):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            dir_names.update(dirs)
+            file_names.update(files)
+        names = _TREE_BASENAMES[src_root] = (file_names, dir_names)
+    return names
+
+
+def _path_claim_exempt(p: str, src_root: str,
+                       bare_dirs_relative: bool = False) -> bool:
+    """True if `p` is a known-good path shape the src-tree check cannot see."""
+    segs = [x for x in p.strip("/").split("/") if x]
+    if not segs:
+        return True
+    if all(x in _PLACEHOLDER_SEGMENTS for x in segs):
+        return True
+    if segs == ["machine"]:
+        return True
+    if _DISK_DEVICE_RE.fullmatch(segs[-1]):
+        return True
+    if (len(segs) >= 2 and segs[0] in _GEOM_PROVIDER_PREFIXES
+            and "." not in segs[-1]):
+        return True
+    if os.path.isdir(FREEBSD_DOC) and os.path.exists(
+            os.path.join(FREEBSD_DOC, p.strip("/"))):
+        return True
+    if len(segs) == 1:
+        file_names, dir_names = _tree_basenames(src_root)
+        # A bare file name ("its `README`") is relative in any chapter. A
+        # bare directory name is a claim about the tree root in the
+        # root-layout chapter (ch1 listed `librescue/` at the top level;
+        # it is rescue/librescue), so it is only accepted elsewhere.
+        if segs[0] in file_names:
+            return True
+        if bare_dirs_relative and segs[0] in dir_names:
+            return True
+    return False
+
+
+def _verify_file_paths(paths: List[str], src_root: str,
+                       bare_dirs_relative: bool = False) -> List[str]:
     """Verify that claimed file paths exist in the source tree.
 
     Returns a list of "path: not found" strings for missing files.
@@ -8009,6 +8086,8 @@ def _verify_file_paths(paths: List[str], src_root: str) -> List[str]:
             leaf = p[len('machine/'):]
             if glob.glob(os.path.join(esc_root, 'sys', '*', 'include', leaf)):
                 continue
+        if _path_claim_exempt(p, src_root, bare_dirs_relative):
+            continue
         # Try glob fallback. Every component taken from the claim is
         # escaped: a wildcard that matched nothing above must not be
         # re-expanded here into a tree-wide search whose first hit is
@@ -8709,6 +8788,9 @@ def _verify_kernel_options(options: List[str], src_root: str) -> List[str]:
 
     Returns the list of options that were not found.
     """
+    # `FOO` is the metasyntactic option of share/mk (WITH_FOO, MK_FOO); it
+    # failed ch4 on 2026-09-02 and again on 2026-12-07.
+    options = [o for o in options if o not in _PLACEHOLDER_SEGMENTS]
     if not options:
         return []
     sys_conf = os.path.join(src_root, "sys", "conf")
@@ -10677,7 +10759,8 @@ def _verify_function_signatures(
 
 
 def fact_check_draft(draft: str, src_root: str,
-                     extra_search_dirs: Optional[List[str]] = None) -> dict:
+                     extra_search_dirs: Optional[List[str]] = None,
+                     bare_dirs_relative: bool = False) -> dict:
     """Run structured fact-checking on a draft chapter.
 
     `extra_search_dirs` widens struct/function verification beyond
@@ -10761,7 +10844,8 @@ def fact_check_draft(draft: str, src_root: str,
     unglossed_jargon = _extract_unglossed_jargon(fact_text)
     unexpanded_acronyms = _extract_unexpanded_acronyms(fact_text)
 
-    paths_missing = _verify_file_paths(file_paths, src_root)
+    paths_missing = _verify_file_paths(file_paths, src_root,
+                                       bare_dirs_relative)
     paths_corrected = [x for x in paths_missing if ' → ' in x]
     paths_missing = [x for x in paths_missing if ' → ' not in x]
 

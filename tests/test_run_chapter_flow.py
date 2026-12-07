@@ -107,7 +107,7 @@ def go(writer, reviewer, max_revisions, fact_seq=None, fact_exc=None):
     seq = list(fact_seq or [facts(0)])
     calls = []
 
-    def fake_fact_check(d, root, extra_search_dirs=None):
+    def fake_fact_check(d, root, extra_search_dirs=None, **_kw):
         calls.append(tag_of(d))
         if fact_exc is not None:
             raise fact_exc
@@ -241,7 +241,7 @@ try:
     try:
         w = StubAgent(lambda p, n: draft("d0"))
         r = StubAgent(lambda p, n: verdict(0))
-        mod.fact_check_draft = lambda d, root, extra_search_dirs=None: facts(0)
+        mod.fact_check_draft = lambda d, root, extra_search_dirs=None, **_kw: facts(0)
         with open(OUT_PATH, "w") as f:
             f.write("PREVIOUS CHAPTER\n")
         with contextlib.redirect_stdout(io.StringIO()):
