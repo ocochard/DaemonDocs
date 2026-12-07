@@ -436,6 +436,11 @@ def install_hang_detector() -> None:
 # behaviour if a chapter turns out to need it.
 WRITER_MAX_TOKENS = int(os.environ.get("DAEMONDOCS_WRITER_MAX_TOKENS", "16384"))
 
+# Improve mode: start from the chapter already on disk instead of drafting
+# (see _improve_plan / run_chapter). Env form so the deployed runner needs
+# no change: launch it with DAEMONDOCS_IMPROVE=1. Same as `--improve`.
+IMPROVE_MODE = os.environ.get("DAEMONDOCS_IMPROVE") == "1"
+
 # Cap for the one step smolagents forces when max_steps runs out
 # (provide_final_answer). That step must hold the reasoning AND the whole
 # chapter in one generation, and on the Qwen4-35B-A3B canaries
@@ -5627,8 +5632,52 @@ def _print_fact_issues(facts: dict) -> None:
         print(f"         - {label}: {sep.join(str(i) for i in items)}")
 
 
+_UNVERIFIED_BANNER_RE = re.compile(
+    r"^> ⚠ \*\*UNVERIFIED DRAFT\*\*.*(?:\n(?!\n).*)*\n?\n?", re.MULTILINE)
+
+
+def _load_existing_draft(text: str) -> str:
+    """Turn a shipped chapter back into a draft: drop what the pipeline added.
+
+    Removes the navigation block, the UNVERIFIED banner and the provenance
+    footer, all of which are rebuilt on write. Link rewrites from the nav
+    linkers stay: they are idempotent and fact-check already handles them.
+    """
+    text = _strip_existing_nav_block(text)
+    text = _UNVERIFIED_BANNER_RE.sub("", text)
+    cut = text.rfind("\n---\n\n> " + _GENERATED_FOOTER_MARK)
+    if cut >= 0:
+        text = text[:cut]
+    return text.strip() + "\n"
+
+
+def _improve_plan(chapter: dict) -> Tuple[str, Optional[str]]:
+    """Decide what improve mode does with one chapter.
+
+    ("skip", None)      existing chapter is approved and clean (no banner);
+    ("improve", draft)  existing DaemonDocs chapter carries the banner;
+    ("generate", None)  no chapter yet, or not one of ours: draft as usual.
+    """
+    path = os.path.join(SRC_ROOT, chapter.get("output_file", "README.md"))
+    if not os.path.isfile(path):
+        return "generate", None
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError:
+        return "generate", None
+    if not _is_daemondocs_generated(text):
+        return "generate", None
+    if "**UNVERIFIED DRAFT**" not in text:
+        return "skip", None
+    draft = _load_existing_draft(text)
+    if _looks_like_stub(draft):
+        return "generate", None
+    return "improve", draft
+
+
 def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
-                dry_run: bool = False) -> bool:
+                dry_run: bool = False,
+                initial_draft: Optional[str] = None) -> bool:
     """Run the multi-pass pipeline: draft → review/revise loop → fact-check → write.
 
     writer      — the writer CodeAgent
@@ -5782,55 +5831,67 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
     # `_collect_tool_stats` / `_format_stats_banner` for the shape.
     stats: dict = {}
 
-    # ---- Pass 1: initial draft ----
-    prompt = build_chapter_prompt(chapter)
-    print("  [draft] writing initial chapter ...")
+    # ---- Pass 1: initial draft (skipped in improve mode) ----
+    # Improve mode (`--improve` / DAEMONDOCS_IMPROVE=1) starts from the
+    # chapter already on disk instead of drafting: the draft stage is the
+    # most expensive one (up to 80 steps), and most shipped chapters were
+    # one criterion short of approval. The loaded draft is graded in
+    # review 1 like any other, so best-draft tracking keeps whichever of
+    # old and new is better, and fact-check still verifies every claim.
+    if initial_draft is not None:
+        draft = initial_draft
+        print(f"  [improve] starting from the existing chapter "
+              f"({draft.count(chr(10))} lines); draft stage skipped")
+    else:
+        # ---- Pass 1: initial draft ----
+        prompt = build_chapter_prompt(chapter)
+        print("  [draft] writing initial chapter ...")
 
-    try:
-        draft = _run_agent(writer, "draft", prompt, stats=stats)
-    except Exception as e:
-        print(f"  ✗ initial draft failed: {e}")
-        return False
-
-    # Defensive: if the very first draft is a stub, retry once with a
-    # pointed reminder. We've observed the writer drift into
-    # "I'm a coding agent that writes files" mode — it builds the
-    # content, hits the open() ban, and eventually returns a status
-    # string ("README.md successfully written...") via final_answer
-    # instead of the chapter. _looks_like_stub catches that. A single
-    # retry with an even more explicit prompt tends to recover.
-    if _looks_like_stub(draft):
-        print("  ⚠ initial draft looks truncated/stub — retrying once "
-              "with explicit final_answer instructions ...")
-        retry_prompt = (
-            prompt
-            + "\n\n---\n\n"
-            + "**RETRY — your previous attempt was rejected as a stub.**\n\n"
-            + "You likely returned a short status string (e.g.\n"
-            + "'README.md successfully written...') or tried to write\n"
-            + "the chapter to a file. NEITHER works.\n\n"
-            + "Do this instead, exactly:\n"
-            + "1. Build the complete Markdown content as a Python string\n"
-            + "   variable (call it `content`).\n"
-            + "2. Call `final_answer(content)`. The return value of\n"
-            + "   final_answer IS the chapter — it must be the full\n"
-            + "   Markdown body starting with `# " + chapter['title'] + "`.\n"
-            + "3. Do NOT call open(), Path.write_text, or any file I/O.\n"
-            + "   They are forbidden and will raise InterpreterError.\n"
-            + "4. The pipeline writes the file once you return. Your job\n"
-            + "   is to return the content string — nothing else.\n"
-        )
         try:
-            draft = _run_agent(writer, "draft-retry", retry_prompt,
-                               stats=stats)
+            draft = _run_agent(writer, "draft", prompt, stats=stats)
         except Exception as e:
-            print(f"  ✗ initial draft retry failed: {e}")
+            print(f"  ✗ initial draft failed: {e}")
             return False
+
+        # Defensive: if the very first draft is a stub, retry once with a
+        # pointed reminder. We've observed the writer drift into
+        # "I'm a coding agent that writes files" mode — it builds the
+        # content, hits the open() ban, and eventually returns a status
+        # string ("README.md successfully written...") via final_answer
+        # instead of the chapter. _looks_like_stub catches that. A single
+        # retry with an even more explicit prompt tends to recover.
         if _looks_like_stub(draft):
-            print("  ✗ initial draft retry still produced a stub — "
-                  "aborting chapter")
-            return False
-        print("  ✓ retry produced a real draft, continuing")
+            print("  ⚠ initial draft looks truncated/stub — retrying once "
+                  "with explicit final_answer instructions ...")
+            retry_prompt = (
+                prompt
+                + "\n\n---\n\n"
+                + "**RETRY — your previous attempt was rejected as a stub.**\n\n"
+                + "You likely returned a short status string (e.g.\n"
+                + "'README.md successfully written...') or tried to write\n"
+                + "the chapter to a file. NEITHER works.\n\n"
+                + "Do this instead, exactly:\n"
+                + "1. Build the complete Markdown content as a Python string\n"
+                + "   variable (call it `content`).\n"
+                + "2. Call `final_answer(content)`. The return value of\n"
+                + "   final_answer IS the chapter — it must be the full\n"
+                + "   Markdown body starting with `# " + chapter['title'] + "`.\n"
+                + "3. Do NOT call open(), Path.write_text, or any file I/O.\n"
+                + "   They are forbidden and will raise InterpreterError.\n"
+                + "4. The pipeline writes the file once you return. Your job\n"
+                + "   is to return the content string — nothing else.\n"
+            )
+            try:
+                draft = _run_agent(writer, "draft-retry", retry_prompt,
+                                   stats=stats)
+            except Exception as e:
+                print(f"  ✗ initial draft retry failed: {e}")
+                return False
+            if _looks_like_stub(draft):
+                print("  ✗ initial draft retry still produced a stub — "
+                      "aborting chapter")
+                return False
+            print("  ✓ retry produced a real draft, continuing")
 
     # ---- Review + revision loop ----
     # Strict gate: only stop when the reviewer truly approves. JSON parse
@@ -7787,13 +7848,17 @@ def _extract_struct_names(text: str) -> List[str]:
     def _in_code(pos: int) -> bool:
         return any(a <= pos < b for a, b in code_spans)
 
-    for m in re.finditer(r'(?<![\w-])struct\s+([a-zA-Z_]\w*)\b', text):
+    # `[ \t]+`, not `\s+`: the keyword and its tag sit on one line. `\s+`
+    # let a heading ending in "... in one struct" plus the next paragraph's
+    # "The header ..." read as `struct The` (ch36, 2026-12-07).
+    for m in re.finditer(r'(?<![\w-])struct[ \t]+([a-zA-Z_]\w*)\b', text):
         name = m.group(1)
         if name in ('struct', 'structs', 'structname'):
             continue
         if name.lower() in _ENGLISH_AFTER_STRUCT:
             continue
-        if not _in_code(m.start()) and re.fullmatch(r"[a-z]+", name):
+        # Plain words, lower- or capitalised, are prose in prose.
+        if not _in_code(m.start()) and re.fullmatch(r"[A-Z]?[a-z]+", name):
             continue
         structs.append(name)
     # Form 2: `` `IDENT` structure`` (with the backticks). Identifier
@@ -9760,6 +9825,11 @@ def _parse_struct_fields(body: str) -> List[str]:
     # `LIST_HEAD(, proc)`, `TAILQ_HEAD(, thread)`. The macro identifier
     # itself is now adjacent to the field name; the field name is the
     # last token on the declarator, so the macro identifier won't win.
+    # Function-pointer members, `void (*m_tag_free)(struct m_tag *);`, lose
+    # their name to the parenthesis strip below, so collect them first.
+    # struct m_tag->m_tag_free was reported bogus in ch36 (2026-12-07).
+    fields.extend(re.findall(
+        r"\(\s*\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\)\s*\(", text))
     text = re.sub(r"\([^()]*\)", " ", text)
 
     for decl in text.split(";"):
@@ -11997,6 +12067,12 @@ def main():
         help="Regenerate even if README.md already exists.",
     )
     parser.add_argument(
+        "--improve", action="store_true",
+        help="Start from the existing chapter instead of drafting: skip "
+             "approved and clean chapters, improve banner-marked ones, "
+             "draft missing ones. Same as DAEMONDOCS_IMPROVE=1.",
+    )
+    parser.add_argument(
         "--reindex", action="store_true",
         help="Rebuild book index from scratch (ignore cached hashes).",
     )
@@ -12095,11 +12171,22 @@ def main():
             print(f"Error: --chapter must be 1..{len(all_chapters)}")
             sys.exit(1)
 
-    # Filter out already-done chapters (unless --force)
+    # Filter out already-done chapters (unless --force). In improve mode
+    # the existing file decides instead (see _improve_plan).
+    improve = args.improve or IMPROVE_MODE
     to_run = []
+    initial_drafts: Dict[str, Optional[str]] = {}
     for ch in chapters:
         out = os.path.join(SRC_ROOT, ch.get("output_file", "README.md"))
-        if not args.force and os.path.exists(out):
+        if improve:
+            action, existing = _improve_plan(ch)
+            if action == "skip":
+                print(f"  skip  {ch['title']} (approved and clean)")
+                continue
+            print(f"  {action:8s} {ch['title']}")
+            initial_drafts[ch["title"]] = existing
+            to_run.append(ch)
+        elif not args.force and os.path.exists(out):
             print(f"  skip  {ch['title']} (README.md exists, use --force)")
         else:
             to_run.append(ch)
@@ -12125,7 +12212,8 @@ def main():
     reviewer = create_reviewer_agent(index)
     ok = 0
     for ch in to_run:
-        if run_chapter(ch, writer, reviewer, args.max_revisions):
+        if run_chapter(ch, writer, reviewer, args.max_revisions,
+                       initial_draft=initial_drafts.get(ch["title"])):
             ok += 1
 
     # Post-processing: cross-README navigation links.
