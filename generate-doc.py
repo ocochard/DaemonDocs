@@ -5590,26 +5590,41 @@ def _criteria_fail_count(criteria: object) -> int:
 _FACT_FIX_MIN_KEEP_RATIO = 0.5
 
 
+# Every category counted in fact_check_draft's `total_issues`, in log
+# order. The printer used to list 7 of the 12 by hand, so a chapter could
+# log "found 1 issue(s):" followed by nothing (ch15, ch26 on 2026-12-07:
+# a bogus struct-field reference). tests/test_fact_issue_printer.py
+# fails if a counted category is missing here.
+_FACT_ISSUE_LABELS = (
+    ("file_paths_not_found", "missing paths"),
+    ("file_paths_corrected", "path correction"),
+    ("structs_not_found", "missing structs"),
+    ("struct_fields_bogus", "struct bodies with bogus fields"),
+    ("struct_bodies_abridged", "abridged struct bodies"),
+    ("struct_field_refs_bogus", "bogus struct field references"),
+    ("funcs_not_found", "missing functions"),
+    ("func_sigs_mismatch", "signature arity mismatches"),
+    ("kernel_options_not_found", "missing kernel options"),
+    ("dtrace_probes_not_found", "missing dtrace probes"),
+    ("malloc_tags_not_found", "missing malloc tags"),
+    ("sysctls_not_found", "suspect sysctl OIDs"),
+)
+
+
 def _print_fact_issues(facts: dict) -> None:
     """Log the per-kind fact-check findings (shared by check and re-check)."""
-    if facts['file_paths_not_found']:
-        print(f"         - missing paths: {', '.join(facts['file_paths_not_found'])}")
-    if facts['file_paths_corrected']:
-        for old, right in (x.split(' → ') for x in facts['file_paths_corrected']):
-            print(f"         - path correction: `{old}` → `{right}`")
-    if facts['structs_not_found']:
-        print(f"         - missing structs: {', '.join(facts['structs_not_found'])}")
-    if facts['funcs_not_found']:
-        print(f"         - missing functions: {', '.join(facts['funcs_not_found'])}")
-    if facts.get('func_sigs_mismatch'):
-        print(f"         - signature arity mismatches: "
-              f"{'; '.join(facts['func_sigs_mismatch'])}")
-    if facts.get('kernel_options_not_found'):
-        print(f"         - missing kernel options: "
-              f"{', '.join(facts['kernel_options_not_found'])}")
-    if facts.get('dtrace_probes_not_found'):
-        print(f"         - missing dtrace probes: "
-              f"{', '.join(facts['dtrace_probes_not_found'])}")
+    for key, label in _FACT_ISSUE_LABELS:
+        items = facts.get(key) or []
+        if not items:
+            continue
+        if key == "file_paths_corrected":
+            for x in items:
+                old, _, right = str(x).partition(" → ")
+                print(f"         - {label}: `{old}` → `{right}`")
+            continue
+        sep = "; " if key in ("func_sigs_mismatch", "struct_fields_bogus",
+                              "struct_bodies_abridged") else ", "
+        print(f"         - {label}: {sep.join(str(i) for i in items)}")
 
 
 def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
@@ -9660,26 +9675,31 @@ def _parse_struct_fields(body: str) -> List[str]:
         decl = decl.strip()
         if not decl:
             continue
-        # Bitfields: `int foo : 3` — keep only the side before `:`.
-        decl = decl.split(":", 1)[0].strip()
-        if not decl:
-            continue
-        # Drop array shapes: `char buf[BUFSIZ]` → `char buf`. The
-        # leading identifier+`[` survives as `buf`.
-        decl = re.sub(r"\[[^\]]*\]", "", decl)
-        # Last whitespace-separated token, with leading `*` stripped.
-        tokens = decl.split()
-        if not tokens:
-            continue
-        last = tokens[-1].lstrip("*").rstrip(",")
-        # Field names are C identifiers — guard against parse residue.
-        # Reject the `union`/`struct` keywords which are emitted when
-        # an anonymous block was recognised but couldn't be fully
-        # parsed (defence-in-depth against the recursion path).
-        if re.fullmatch(r"[A-Za-z_]\w*", last) and last not in {
-            "union", "struct"
-        }:
-            fields.append(last)
+        # One declaration can carry several declarators: `int a, b;` and
+        # the bitfield pair `uint32_t m_type:8, m_flags:24;` in struct
+        # mbuf. Taking only the last token of the whole declaration
+        # dropped all but one (the `:` split threw away `m_flags`), and
+        # the most-cited mbuf field was reported bogus in every
+        # networking chapter (full regen, 2026-12-07). Commas inside
+        # parentheses and braces were already stripped above.
+        for piece in decl.split(","):
+            # Bitfields: `int foo : 3` — keep only the side before `:`.
+            piece = piece.split(":", 1)[0].strip()
+            # Drop array shapes: `char buf[BUFSIZ]` → `char buf`.
+            piece = re.sub(r"\[[^\]]*\]", "", piece)
+            # Last whitespace-separated token, with leading `*` stripped.
+            tokens = piece.split()
+            if not tokens:
+                continue
+            last = tokens[-1].lstrip("*")
+            # Field names are C identifiers — guard against parse residue.
+            # Reject the `union`/`struct` keywords which are emitted when
+            # an anonymous block was recognised but couldn't be fully
+            # parsed (defence-in-depth against the recursion path).
+            if re.fullmatch(r"[A-Za-z_]\w*", last) and last not in {
+                "union", "struct"
+            }:
+                fields.append(last)
     return fields
 
 
