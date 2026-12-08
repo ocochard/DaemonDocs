@@ -131,6 +131,19 @@ SELF_RE=$(echo "$SELF_NAME" | sed 's/[.[\*^$]/\\&/g')
 OTHERS=$(pgrep -lf "$SELF_RE $LABEL( |$)" 2>/dev/null \
     | grep -E '^[0-9]+ (/[^ ]*/)?[a-z]*sh +[^ ]*'"$SELF_RE"' ' \
     | awk '{print $1}' | grep -v "^$$\$" | tr '\n' ' ')
+# The pipeline above runs in subshells forked from this one, and until a
+# subshell execs it carries this runner's own argv, so pgrep can list it
+# as "another runner". That refused all three launches on 2026-12-08 with
+# PIDs that no longer existed. A real runner outlives a one-second wait;
+# those subshells do not.
+if [ -n "$(echo "$OTHERS" | tr -d ' ')" ]; then
+    sleep 1
+    STILL=""
+    for p in $OTHERS; do
+        kill -0 "$p" 2>/dev/null && STILL="$STILL $p"
+    done
+    OTHERS=$STILL
+fi
 if [ -n "$(echo "$OTHERS" | tr -d ' ')" ]; then
     echo "$SELF_NAME: a runner for label '$LABEL' is already alive (pid$OTHERS); refusing to start a second one. Kill it first, or use a different LABEL." >&2
     exit 1
