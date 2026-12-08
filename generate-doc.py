@@ -5767,14 +5767,51 @@ _UNVERIFIED_BANNER_RE = re.compile(
     r"^> ⚠ \*\*UNVERIFIED DRAFT\*\*.*(?:\n(?!\n).*)*\n?\n?", re.MULTILINE)
 
 
+# Links the nav linkers add on write; undone when a shipped chapter is
+# loaded back as a draft (improve mode). In ch7 (2026-12-08) the reviewer
+# failed accessibility over "sixteen auto-generated cross-chapter glossary
+# links", text it never sees in a fresh run, and the writer spent a round
+# removing links the nav pass puts straight back.
+_GLOSSARY_LINK_RE = re.compile(
+    r"\[([^\]\n]+)\]\([^)\s]*#" + "glossary" + r"\)")
+_MANPAGE_LINK_RE = re.compile(
+    r"\[(`?)([A-Za-z0-9_.+\-]+\(\d[a-z0-9]*\))\1\]\(([^)\s]+)\)")
+_SOURCE_LINK_RE = re.compile(r"\[`([^`\n]+)`\]\(([^)\s#]+)\)")
+
+
+def _unlink_linker_output(text: str) -> str:
+    """Turn nav-linker links back into the text the writer wrote."""
+    text = _GLOSSARY_LINK_RE.sub(lambda m: m.group(1), text)
+
+    def _man(m: "re.Match") -> str:
+        target = m.group(3)
+        if target.startswith(("http://", "https://")) or not re.search(
+                r"\.\d[a-z0-9]*$", target):
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}{m.group(1)}"
+
+    text = _MANPAGE_LINK_RE.sub(_man, text)
+
+    def _src(m: "re.Match") -> str:
+        label, target = m.group(1), m.group(2)
+        if target.startswith(("http://", "https://", "mailto:")):
+            return m.group(0)
+        if (os.path.basename(target.rstrip("/"))
+                != os.path.basename(label.rstrip("/"))):
+            return m.group(0)
+        return f"`{label}`"
+
+    return _SOURCE_LINK_RE.sub(_src, text)
+
+
 def _load_existing_draft(text: str) -> str:
     """Turn a shipped chapter back into a draft: drop what the pipeline added.
 
-    Removes the navigation block, the UNVERIFIED banner and the provenance
-    footer, all of which are rebuilt on write. Link rewrites from the nav
-    linkers stay: they are idempotent and fact-check already handles them.
+    Removes the navigation block, the links the nav linkers inserted, the
+    UNVERIFIED banner and the provenance footer; all are rebuilt on write.
     """
     text = _strip_existing_nav_block(text)
+    text = _unlink_linker_output(text)
     text = _UNVERIFIED_BANNER_RE.sub("", text)
     cut = text.rfind("\n---\n\n> " + _GENERATED_FOOTER_MARK)
     if cut >= 0:

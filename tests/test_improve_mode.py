@@ -64,6 +64,24 @@ check("banner removed", "UNVERIFIED DRAFT" not in d)
 check("footer removed", mod._GENERATED_FOOTER_MARK not in d)
 check("body kept", BODY.strip() in d)
 
+print("1b) linker links are undone")
+LINKED = ("# T\n\n## Quick Summary\n\nA [slab](#glossary) holds items; see "
+          "[vnode](../../sys/fs/README.md#glossary). Call "
+          "[`malloc(9)`](../../share/man/man9/malloc.9) or "
+          "[free(9)](../../share/man/man9/free.9).\n\n## See Also\n\n"
+          "- [`sys/vm/uma_core.c`](../vm/uma_core.c)\n"
+          "- [Real site](https://www.freebsd.org/)\n"
+          "- [`other label`](../vm/uma_core.c)\n")
+u = mod._load_existing_draft(LINKED)
+check("glossary links become plain terms",
+      "A slab holds" in u and "see vnode." in u, u)
+check("man-page links keep their backticks or plain form",
+      "Call `malloc(9)` or free(9)." in u, u)
+check("source links become backticked paths", "- `sys/vm/uma_core.c`" in u, u)
+check("ordinary links are left alone",
+      "[Real site](https://www.freebsd.org/)" in u
+      and "[`other label`](../vm/uma_core.c)" in u, u)
+
 print("2) plan")
 TMP = tempfile.mkdtemp(prefix="daemondocs-improve-")
 saved_root = mod.SRC_ROOT
