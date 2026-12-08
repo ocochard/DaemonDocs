@@ -4623,6 +4623,128 @@ def _gloss_pass(writer, chapter: dict, draft: str, label: str,
     return new
 
 
+# --- Pre-review banned-word pass ------------------------------------------
+#
+# Full regen 2026-12-07/08: no_marketing was a final failing criterion in
+# ch13, ch14, ch36 and ch37, each over one word from the fixed list the
+# reviewer is told to FAIL on. A fixed list is checkable without a model,
+# so, like the gloss pass, the hits are fixed before the reviewer spends a
+# round finding them. Uses the same _FORBIDDEN_MARKETING_WORDS constant as
+# both prompts, so the three can never disagree.
+_BANNED_PASS_MAX_STEPS = 12
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+
+
+def _banned_phrases() -> List[str]:
+    return [w.strip() for w in _FORBIDDEN_MARKETING_WORDS.split(",")
+            if w.strip()]
+
+
+def _banned_word_hits(draft: str) -> List[Tuple[str, str]]:
+    """(phrase, unique verbatim snippet) for each banned phrase in prose.
+
+    Code blocks and inline code are masked, headings and the nav block are
+    skipped, and "Advanced Notes" (the section title the rubric allows) is
+    not a hit. One entry per phrase: the first prose use.
+    """
+    stripped = _strip_existing_nav_block(draft)
+    prose = _mask_fenced_blocks(stripped)
+    prose = _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), prose)
+    hits: List[Tuple[str, str]] = []
+    for phrase in _banned_phrases():
+        pat = re.compile(r"(?<![\w-])" + re.escape(phrase).replace(
+            r"\ ", r"\s+") + r"(?![\w-])", re.IGNORECASE)
+        for m in pat.finditer(prose):
+            line_start = prose.rfind("\n", 0, m.start()) + 1
+            if prose.startswith("#", line_start):
+                continue
+            if (phrase == "advanced"
+                    and re.match(r"\s+Notes\b", prose[m.end():])):
+                continue
+            line_end = prose.find("\n", m.end())
+            line_end = len(prose) if line_end < 0 else line_end
+            snippet = None
+            for width in (60, 120, 200):
+                a = max(line_start, m.start() - width)
+                b = min(line_end, m.end() + width)
+                cand = stripped[a:b]
+                if draft.count(cand) == 1:
+                    snippet = cand
+                    break
+            hits.append((phrase, snippet))
+            break
+    return hits
+
+
+def build_banned_word_prompt(chapter: dict, hits: List[Tuple[str, str]]
+                             ) -> str:
+    """Writer prompt for the pre-review banned-word pass."""
+    items = []
+    for phrase, snip in hits:
+        where = (f"; it appears in this exact text:\n  {snip!r}" if snip
+                 else " (find its use in prose yourself)")
+        items.append(f"- `{phrase}`{where}")
+    return textwrap.dedent("""\
+        You are polishing a chapter of "FreeBSD Internals" before review.
+        These banned marketing words appear in its prose:
+
+        {items}
+
+        ## Your task
+
+        Rewrite ONLY the sentence around each word so the word is gone:
+        replace it with the concrete fact it stands for, or drop it if the
+        sentence still says something without it. Do not use any other word
+        from this list instead: {banned}. Do not change anything else.
+
+        The location of each word is given above as an exact Python string.
+        Do NOT write code to search the draft. For each one:
+
+            old = <that exact string, copied as given>
+            assert old in draft
+            draft = draft.replace(old, <the rewritten text>)
+
+        Do several per step; the whole task should take 1-3 steps.
+
+        {edit_in_place}
+
+        Chapter: {title}
+    """).format(items="\n".join(items), banned=_FORBIDDEN_MARKETING_WORDS,
+                edit_in_place=_EDIT_DRAFT_IN_PLACE,
+                title=chapter["title"]).lstrip()
+
+
+def _banned_word_pass(writer, chapter: dict, draft: str, label: str,
+                      stats: Optional[dict] = None) -> str:
+    """Remove banned marketing words before a review; return the draft to use."""
+    hits = _banned_word_hits(draft)
+    if not hits:
+        return draft
+    before = len(hits)
+    print(f"  [banned {label}] {before} banned word(s): "
+          f"{', '.join(p for p, _ in hits)}")
+    try:
+        new = _run_agent(writer, f"banned {label}",
+                         build_banned_word_prompt(chapter, hits),
+                         stats=stats, variables={"draft": draft},
+                         max_steps=_BANNED_PASS_MAX_STEPS)
+    except Exception as e:
+        print(f"  ✗ banned {label} failed: {e}; keeping the draft")
+        return draft
+    if (not new or _looks_like_stub(new)
+            or len(new) < _GLOSS_PASS_MIN_KEEP_RATIO * len(draft)):
+        print(f"  ⚠ banned {label}: output is a stub or lost text — "
+              f"keeping the draft")
+        return draft
+    after = len(_banned_word_hits(new))
+    if after >= before:
+        print(f"  ⚠ banned {label}: no progress ({before} -> {after}) — "
+              f"keeping the draft")
+        return draft
+    print(f"  [banned {label}] {before} -> {after} banned word(s)")
+    return new
+
+
 # Revision and fact-fix used to require the writer to re-emit the whole
 # chapter in one final_answer. On the Qwen4-35B-A3B canaries
 # (2026-12-06) long chapters (1000+ lines, ~15-20k tokens) did not fit in
@@ -5931,6 +6053,9 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
         revision += 1
         # Fix the jargon the reviewer is about to be told to FAIL on.
         draft = _gloss_pass(writer, chapter, draft, str(revision), stats)
+        # And the banned marketing words it would FAIL no_marketing on.
+        draft = _banned_word_pass(writer, chapter, draft, str(revision),
+                                  stats)
         print(f"  [review {revision}] evaluating draft ...")
 
         try:
