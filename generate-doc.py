@@ -4661,6 +4661,15 @@ def _banned_word_hits(draft: str) -> List[Tuple[str, str]]:
             if (phrase == "advanced"
                     and re.match(r"\s+Notes\b", prose[m.end():])):
                 continue
+            # A capitalised word followed by another capitalised word is
+            # part of a name, not marketing: "ACPI (Advanced Configuration
+            # and Power Interface)", APIC, AHCI, "Modern Operating
+            # Systems". The rubric bans these words as generic adjectives
+            # only. On 2026-12-08 the pass tried to rewrite ACPI's
+            # official expansion away; only the no-progress guard saved it.
+            if (m.group(0)[:1].isupper()
+                    and re.match(r"\s+[A-Z]", prose[m.end():])):
+                continue
             line_end = prose.find("\n", m.end())
             line_end = len(prose) if line_end < 0 else line_end
             snippet = None

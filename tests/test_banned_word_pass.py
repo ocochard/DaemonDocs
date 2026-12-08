@@ -83,6 +83,14 @@ check("snippet is verbatim and unique", hits and hits[0][1]
       and DIRTY.count(hits[0][1]) == 1 and "simply" in hits[0][1])
 check("ignores code, headings and the allowed title",
       mod._banned_word_hits(CLEAN) == [], str(mod._banned_word_hits(CLEAN)))
+NAMES = ("# T\n\n## Quick Summary\n\nACPI (Advanced Configuration and "
+         "Power Interface) and the APIC (Advanced Programmable Interrupt "
+         "Controller), per Modern Operating Systems.\n\n" + PAD)
+check("ignores banned words inside proper names",
+      mod._banned_word_hits(NAMES) == [], str(mod._banned_word_hits(NAMES)))
+check("still flags a sentence-initial generic use",
+      [p for p, _ in mod._banned_word_hits(
+          "# T\n\nModern kernels do this.\n\n" + PAD)] == ["modern"])
 NAV = (mod._AUTO_GEN_BANNER + "\n\n---\n**Navigation:**\n  **Related:** "
        "[A powerful chapter](x.md)\n---\n\n")
 check("ignores the nav block",
