@@ -8724,7 +8724,7 @@ def _verify_structs(structs: List[str], src_root: str,
     # only candidate-definition lines so the 1 MB cap holds them.
     # Forward decls (`struct foo;`) and pointer uses (`struct foo *p`)
     # are intentionally NOT matched by either alternative.
-    return _verify_with_cache(
+    missing = _verify_with_cache(
         "struct", structs, src_root,
         pattern_template=(
             r"struct\s+({alt})(?:\s*\{{|\s*$)"
@@ -8801,6 +8801,20 @@ def _verify_structs(structs: List[str], src_root: str,
         ),
         extra_search_dirs=extra_search_dirs,
     )
+    if not missing:
+        return missing
+    # A tag that is only ever forward-declared, `struct NAME;`, is real
+    # but has no body anywhere: sys/net/vnet.h uses `struct _hack;` as a
+    # compile-time trick inside VNET_DEFINE, and ch20 (2026-12-08) was
+    # reported for quoting it verbatim. The bare `;` right after the tag
+    # is what separates a declaration from a use (`struct thread *td;`).
+    declared = set(missing) - set(_verify_with_cache(
+        "struct_fwd", missing, src_root,
+        pattern_template=r"\bstruct\s+({alt})\s*;",
+        shape_grep="struct[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*;",
+        extra_search_dirs=extra_search_dirs,
+    ))
+    return [x for x in missing if x not in declared]
 
 
 def _verify_functions(funcs: List[str], src_root: str,
