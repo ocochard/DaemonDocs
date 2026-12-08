@@ -10184,6 +10184,65 @@ def _struct_field_aliases(content: str, real_fields: set) -> List[str]:
     return aliases
 
 
+# Statement-style field macros inside a struct body: `KOBJ_CLASS_FIELDS;`
+# expands to name, methods, size, baseclasses, refs, ops, ... Every kobj
+# class (newbus drivers, sound feeders, pcib) starts that way, and the
+# body parser saw one opaque declaration, so `feeder_class->name` was
+# reported bogus (ch39, full regen 2026-12-08).
+_FIELD_MACRO_STMT_RE = re.compile(r"^[ \t]*([A-Z][A-Z0-9_]*)[ \t]*;", re.MULTILINE)
+_FIELD_MACRO_CACHE: Dict[Tuple[str, str], Tuple[str, ...]] = {}
+
+
+def _macro_replacement(name: str, content: str) -> Optional[str]:
+    """Replacement text of an argument-less `#define NAME`, continuations joined."""
+    m = re.search(r"^[ \t]*#[ \t]*define[ \t]+" + re.escape(name)
+                  + r"(?![\w(])((?:[^\n]*\\\n)*[^\n]*)", content,
+                  re.MULTILINE)
+    if not m:
+        return None
+    return m.group(1).replace("\\\n", "\n")
+
+
+def _expand_field_macros(body: str, content: str, src_root: str,
+                         depth: int = 0) -> List[str]:
+    """Fields contributed by statement-style macros in a struct body."""
+    fields: List[str] = []
+    for name in sorted(set(_FIELD_MACRO_STMT_RE.findall(
+            _strip_c_comments(body)))):
+        key = (src_root, name)
+        if key not in _FIELD_MACRO_CACHE:
+            repl = _macro_replacement(name, content)
+            if repl is None:
+                try:
+                    out = subprocess.run(
+                        ["grep", "-rlE", "--include=*.h",
+                         r"^[[:space:]]*#[[:space:]]*define[[:space:]]+"
+                         + name + r"([[:space:]]|$)",
+                         os.path.join(src_root, "sys")],
+                        capture_output=True, text=True, errors="replace",
+                        timeout=_GREP_TIMEOUT_SEC).stdout.split()
+                except (subprocess.TimeoutExpired, OSError):
+                    out = []
+                for path in out[:3]:
+                    try:
+                        with open(path, encoding="utf-8",
+                                  errors="replace") as f:
+                            repl = _macro_replacement(name, f.read())
+                    except OSError:
+                        repl = None
+                    if repl is not None:
+                        break
+            found: List[str] = []
+            if repl is not None:
+                found = _parse_struct_fields(repl)
+                if depth < 2:
+                    found += _expand_field_macros(repl, content, src_root,
+                                                  depth + 1)
+            _FIELD_MACRO_CACHE[key] = tuple(found)
+        fields.extend(_FIELD_MACRO_CACHE[key])
+    return fields
+
+
 def _real_struct_fields(struct_name: str, src_root: str,
                         extra_search_dirs: Optional[List[str]] = None
                         ) -> frozenset:
@@ -10426,6 +10485,12 @@ def _real_struct_fields(struct_name: str, src_root: str,
             extra = _struct_field_aliases(win_content, set(real))
             if extra:
                 real = frozenset(real | set(extra))
+            win_body = _extract_struct_body(win_content, struct_name)
+            if win_body:
+                from_macros = _expand_field_macros(win_body, win_content,
+                                                   src_root)
+                if from_macros:
+                    real = frozenset(real | set(from_macros))
         _STRUCT_FIELDS_CACHE[cache_key] = real
         return real
 
