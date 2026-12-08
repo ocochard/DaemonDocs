@@ -8764,7 +8764,8 @@ def _verify_with_cache(kind: str, symbols: List[str], src_root: str,
 
 
 def _verify_structs(structs: List[str], src_root: str,
-                    extra_search_dirs: Optional[List[str]] = None
+                    extra_search_dirs: Optional[List[str]] = None,
+                    follow_aliases: bool = True
                     ) -> List[str]:
     """Verify that claimed struct names exist in the source tree.
 
@@ -8883,7 +8884,58 @@ def _verify_structs(structs: List[str], src_root: str,
         shape_grep="struct[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*;",
         extra_search_dirs=extra_search_dirs,
     ))
-    return [x for x in missing if x not in declared]
+    missing = [x for x in missing if x not in declared]
+    if not missing or not follow_aliases:
+        return missing
+    # A tag renamed by the preprocessor is real too: LinuxKPI's wait.h has
+    # `#define wait_queue_entry wait_queue` over `struct wait_queue {`, and
+    # ch43 (2026-12-08) was reported for `struct wait_queue_entry`. The
+    # alias counts only when its target is itself a real struct.
+    aliases = _define_alias_targets(missing, src_root, extra_search_dirs)
+    bad_targets = set(_verify_structs(
+        sorted(set(aliases.values())), src_root, extra_search_dirs,
+        follow_aliases=False,
+    )) if aliases else set()
+    real = {n for n, t in aliases.items() if t not in bad_targets}
+    return [x for x in missing if x not in real]
+
+
+def _define_alias_targets(names: List[str], src_root: str,
+                          extra_search_dirs: Optional[List[str]] = None
+                          ) -> Dict[str, str]:
+    """Map each name in `names` to X for a `#define NAME X` in the tree.
+
+    Only a bare identifier counts as X; anything longer is a macro, not a
+    rename. A grep failure or timeout returns {} (fail-closed: the names
+    stay missing).
+    """
+    names = [n for n in names if re.fullmatch(r"[A-Za-z_]\w*", n)]
+    if not names:
+        return {}
+    roots, _ = _resolve_search_roots(src_root, extra_search_dirs)
+    # "\t" is a real tab here, which BSD `grep -E` brackets need.
+    pat = ("^[ \t]*#[ \t]*define[ \t]+(" + "|".join(names)
+           + ")[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*$")
+    # Fixed strings first, as in `_batched_grep_present`: BSD `grep -E`
+    # with an alternation over the whole tree outruns the timeout.
+    cmd = (
+        "grep -rhwF --include='*.h' --include='*.c' "
+        + " ".join(f"-e {shlex.quote(n)}" for n in names) + " "
+        + " ".join(f"{shlex.quote(r)}/" for r in roots)
+        + f" 2>/dev/null | grep -E {shlex.quote(pat)}"
+        + f" | head -c {_GREP_OUTPUT_CAP_SMALL_BYTES}"
+    )
+    try:
+        out = subprocess.run(cmd, shell=True, capture_output=True,
+                             timeout=_GREP_TIMEOUT_SEC).stdout
+    except subprocess.TimeoutExpired:
+        return {}
+    found: Dict[str, str] = {}
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        m = re.match(r"\s*#\s*define\s+(\w+)\s+(\w+)\s*$", line)
+        if m and m.group(1) in names and m.group(2) != m.group(1):
+            found.setdefault(m.group(1), m.group(2))
+    return found
 
 
 def _verify_functions(funcs: List[str], src_root: str,
@@ -8977,13 +9029,16 @@ def _verify_functions(funcs: List[str], src_root: str,
     #      column 0 because the return type is on the previous line.
     #      Without this, `tcp_newtcpcb(struct inpcb *, ...)` lines are
     #      filtered out and the symbol is wrongly reported missing.
+    #      Blanks before `(` are allowed: ACPICA writes `AcpiWalkResources (`,
+    #      and every ACPICA function ch42 (2026-12-08) cited was reported
+    #      missing. Literal tab, as above.
     return _verify_with_cache(
         "func", funcs, src_root,
         pattern_template=pattern,
         shape_grep=(
             "^[ 	]*#?[ 	]*[A-Za-z_][A-Za-z0-9_ 	*]*[ 	*]"
             r"[A-Za-z_][A-Za-z0-9_]*[ 	]*\("
-            r"|^[A-Za-z_][A-Za-z0-9_]*\("
+            "|^[A-Za-z_][A-Za-z0-9_]*[ 	]*\\("
             # 2b. The same, indented (kobj .m CODE blocks), without a
             #     trailing `;`. Literal tab, as above.
             "|^[ 	]+[A-Za-z_][A-Za-z0-9_]*[ 	]*\\([^;]*$"
