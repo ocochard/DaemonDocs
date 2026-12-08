@@ -129,8 +129,9 @@ check("falls back to the first dict when none has criteria",
       mod._extract_json('x {"a": 1} y {"b": 2}') == {"a": 1})
 broken = ('{"grade": "PASS", "criteria": {"completeness": '
           '"PASS: discussion of "background processing" here"}}')
-check("unescaped inner quotes still yield None (parse-retry path)",
-      mod._extract_json(broken) is None,
+check("unescaped inner quotes are repaired, text kept",
+      mod._extract_json(broken) == {"grade": "PASS", "criteria": {
+          "completeness": 'PASS: discussion of "background processing" here'}},
       f"got {mod._extract_json(broken)!r}")
 
 print()

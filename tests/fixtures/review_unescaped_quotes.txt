@@ -1,0 +1,116 @@
+{
+  "grade": "PASS",
+  "criteria": {
+    "completeness": "PASS: all five key questions are answered with technical 
+detail, not hinted at - RSDP-to-acpi0-to-children (Architecture plus 'Which ACPI
+objects become newbus devices'), the unmodified-ACPICA rationale and the AcpiOs*
+service set (Quick Summary/Architecture), _CRS-to-IRQ/I-O-port/memory 
+translation plus the firmware-bug catalogue ('_CRS to resources', 'When firmware
+is wrong'), SCI/GPE dispatch and the EC serial plus Global Lock ('From SCI 
+interrupt to AML', 'From GPE to notification', 'The embedded controller'), and 
+the S3 handshake versus s2idle/acpi_spmc contrast ('Sleep: S3 versus s2idle').",
+    "accuracy": "PASS: every cited struct, function and path is either on the 
+Verified lists or a non-finding; no invented entities and no substantive 
+internal contradictions. One imprecision is raised as an informational issue 
+(the host-bridge resource-parsing mechanism).",
+    "source_coverage": "PASS: all 15 expected files are quoted with code and 
+explained rather than listed - acpi.c, acpivar.h, acpi_if.m, acpi_resource.c, 
+OsdInterrupt.c, OsdSchedule.c, OsdSynch.c, acpi_ec.c, acpi_cpu.c, 
+acpi_powerres.c, acpi_spmc.c, acpi_pcib_acpi.c, acpixf.h, madt.c and 
+acpi_wakeup.c.",
+    "mermaid_diagram": "PASS: valid stateDiagram-v2 - correct keywords, balanced
+brackets, proper arrows, self-transitions and [*] endpoints; it models this 
+subsystem specifically (table load, namespace ready, bus probe, C-state loop, S3
+handshake with the susp_force_to abort edge, s2idle/DSM constraint path, S5 
+exit), not a generic placeholder.",
+    "accessibility": "PASS: tone is educational, WHY is explained throughout, 
+and there are OS-theory connections (the 'Textbook connection' paragraph, plus 
+newbus/devclass/resource-manager/taskqueue glosses). Per-term accounting of the 
+flagged list: 'lock order' is glossed inline ('enforcing one globally consistent
+acquisition sequence, so two threads cannot deadlock by taking the same locks in
+opposite orders'); 'witness' is glossed inline ('witness(9) (the kernel's lock 
+dependency validator)'); 'pcb' is glossed inline ('the process control block, 
+holding one thread's saved CPU state'); 'SMM' is glossed inline ('System 
+Management Mode, the hidden highest-privilege mode the CPU enters behind the 
+OS's back'); 'RSDP' is expanded at its first appearance in the Glossary ('Root 
+System Description Pointer, the single fixed location where firmware leaves the 
+address of the first ACPI table'), and the Glossary precedes its first prose use
+in Architecture, so no additional inline gloss is required. The residual jargon 
+gap (RSDT/XSDT) is recorded as a polish item below, not a criterion failure.",
+    "structure": "PASS: all required sections are present and substantive - 
+Quick Summary (four paragraphs, no code), Glossary (8 one-line definitions, at 
+the top of the allowed range), Architecture, Key Data Structures, Flow / 
+Diagram, Advanced Notes and See Also; none is empty or a single sentence.",
+    "no_marketing": "PASS: none of the forbidden words or close paraphrases 
+appear in prose; 'advanced' occurs only in the allowed 'Advanced Notes' section 
+title.",
+    "rationale": "PASS: every non-obvious mechanism gets first-introduction 
+rationale - why ACPICA stays unmodified (vendor-drop mergeability), why the task
+queue uses a preallocated slot array (malloc unsafe from interrupt context), why
+acpi_intr is a singly-linked list (tiny count, searched on every install), why 
+acpi_powerreference carries two TAILQ_ENTRY fields (O(1) refcounting in both 
+directions, no extra allocation), why suspend uses an sx rather than an mtx, why
+the EC needs a serial plus the FADT Global Lock rather than a plain mutex, and 
+why the wakeup trampoline must fit one page. Choices the kernel offers are 
+justified on both sides (P_BLK port write vs MWAIT, deferred vs direct GED 
+handling, S3 vs s2idle, SLIST vs TAILQ)."
+  },
+  "issues": [
+    "Accessibility polish (not a criterion failure): RSDT and XSDT are used 
+unexpanded in Architecture ('acpi_Startup() consumes the RSDP to find the 
+RSDT/XSDT, loads those, then loads the DSDT and any SSDTs'), and SSDT is only 
+alluded to in the DSDT glossary line. Since the Glossary is already at the 
+8-entry maximum, fold these into existing entries rather than adding lines - 
+e.g. extend the RSDP entry to '...the address of the RSDT (Root System 
+Description Table) or XSDT (Extended ...), the tables that list the rest, 
+including the DSDT' - so the table-discovery chain is readable without the 
+Glossary.",
+    "Reconcile the host-bridge resource-parsing description with the code shown.
+'_CRS to resources' says 'a host bridge installs its own set of callbacks so 
+that _CRS becomes windows on the bus', but the host-bridge section illustrates 
+this with AcpiWalkResources(sc->ap_handle, "_CRS", acpi_pcib_producer_handler, 
+sc) - a single handler passed directly to the ACPICA walk - and then claims 
+'This is exactly the indirection acpi_parse_resource_set exists for'. Those are 
+two different mechanisms (a function-pointer set consulted by 
+acpi_parse_resource() versus a handler given to AcpiWalkResources). State which 
+one acpi_pcib_acpi.c actually uses for host windows, or show both and say how 
+they relate, so the reader is not left thinking the producer handler is a member
+of struct acpi_parse_resource_set.",
+    "The EC transaction snippet is heavily elided ('<command reg>', '<status 
+reg>', '<output buffer full>', '<acquire the global lock, bounded by 
+EC_LOCK_TIMEOUT>'), which is honest but leaves a reader unable to grep the 
+source for anything except the softc fields and the three timeout constants. 
+Either restore the real register/status macro names for the command and data 
+windows, or trim the block to the ordering (serial begin, global lock, command 
+write, poll loop, data read, serial end) and describe the protocol in prose 
+instead of placeholders."
+  ],
+  "praise": [
+    "Rationale is consistently strong: nearly every non-obvious design choice 
+(unmodified ACPICA, preallocated task slots, sx-vs-mtx for suspend, EC Global 
+Lock plus serial, one-page wakeup trampoline, power-resource ordering by 
+ap_order) is justified by the engineering problem it solves rather than 
+described structurally.",
+    "The firmware-bug material is excellent - acpi_res_ignore() and the 
+fixed-versus-relocatable I/O _CRS workaround are quoted and framed as 'a 
+catalogue of firmware bugs', which answers the 'what happens when firmware is 
+wrong' question concretely and ties it back to the 'Where discovery fails' 
+troubleshooting note.",
+    "The discovery section cleanly separates three questions that are usually 
+conflated: the creation gate (type switch in the scan-children walk), the 
+matching gate (acpi_device_id_probe returning ENXIO after the device already 
+exists) and presence (_STA via acpi_DeviceIsPresent/acpi_always_present).",
+    "Source coverage is genuine rather than decorative - real code is quoted 
+from all 15 expected files and tied to the narrative, e.g. the madt.c 
+interrupt-source-override special case (GlobalIrq > 15) that explains exactly 
+why acpi_OverrideInterruptLevel() has to exist.",
+    "The 'Textbook connection' paragraph in Advanced Notes gives a real 
+OS-theory anchor (firmware-published topology versus a flat driver list, and the
+consequences: no fixed device list, contradictory descriptions, untrusted 
+bytecode behind a narrow API) that lifts the chapter above a code tour.",
+    "The DTrace guidance is practical and correct in shape: it explains why 
+probing at the Osd/resource-set boundary beats probing inside the interpreter, 
+and the fdt example's argument indices (arg0 dev, arg2 low, arg3 high, arg4 len)
+match the signature the draft itself gives for acpi_res_set_iorange()."
+  ]
+}

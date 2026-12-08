@@ -6113,6 +6113,10 @@ def run_chapter(chapter: dict, writer, reviewer, max_revisions: int,
             break
 
         review_json = _extract_json(review_raw)
+        # A dict without "criteria" is a fragment, not a verdict. Taking it
+        # graded ch42 0/8 (2026-12-08) instead of retrying the parse.
+        if review_json is not None and "criteria" not in review_json:
+            review_json = None
         if review_json is None:
             if not parse_retry_used:
                 parse_retry_used = True
@@ -7580,6 +7584,56 @@ def _link_glossary_first_use(
     return new_content, linked
 
 
+def _repair_json_quotes(text: str) -> str:
+    """Escape double quotes that sit inside a JSON string value.
+
+    Reviewers quote code in their verdicts, e.g. `..., "_CRS", handler)`,
+    without escaping the quotes, and the verdict stops parsing (ch42,
+    2026-12-08: an apparent all-PASS review was lost). A quote ends the
+    string only if what follows fits JSON grammar: `}` `]` `:` or end of
+    text, or `,` followed by the start of another value. Anything else is
+    an inner quote and gets escaped.
+    """
+    out: List[str] = []
+    in_str = False
+    i, n = 0, len(text)
+
+    def _next(j: int) -> int:
+        while j < n and text[j] in " \t\r\n":
+            j += 1
+        return j
+
+    while i < n:
+        c = text[i]
+        if not in_str:
+            if c == '"':
+                in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == '"':
+            j = _next(i + 1)
+            closes = j >= n or text[j] in "}]:"
+            if not closes and text[j] == ",":
+                k = _next(j + 1)
+                closes = k >= n or text[k] in '"{[]}-0123456789' or \
+                    text.startswith(("true", "false", "null"), k)
+            if closes:
+                in_str = False
+                out.append(c)
+            else:
+                out.append('\\"')
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _extract_json(text: str) -> Optional[dict]:
     """Extract a JSON object from LLM output (may have prose around it).
 
@@ -7633,6 +7687,21 @@ def _extract_json(text: str) -> Optional[dict]:
             if first_dict is None:
                 first_dict = obj
         pos = text.find("{", pos + 1)
+    # No verdict found as written: retry on a repaired copy, tolerating raw
+    # newlines inside strings (strict=False) and unescaped inner quotes.
+    start = text.find("{")
+    if start != -1:
+        repaired = _repair_json_quotes(text[start:])
+        lenient = json.JSONDecoder(strict=False)
+        pos = repaired.find("{")
+        while pos != -1:
+            try:
+                obj, _end = lenient.raw_decode(repaired, pos)
+            except (json.JSONDecodeError, ValueError):
+                obj = None
+            if isinstance(obj, dict) and "criteria" in obj:
+                return obj
+            pos = repaired.find("{", pos + 1)
     return first_dict
 
 
