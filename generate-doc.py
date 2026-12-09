@@ -4871,7 +4871,10 @@ def _draft_mentions(draft: str, names: List[str]) -> str:
 
 
 def _function_excerpts(names: List[str], src_root: str,
-                       extra_search_dirs: Optional[List[str]] = None) -> str:
+                       extra_search_dirs: Optional[List[str]] = None,
+                       max_funcs: int = _GROUND_MAX_FUNCS,
+                       max_chars: int = _GROUND_MAX_EXCERPT_CHARS,
+                       labels: Optional[Dict[str, str]] = None) -> str:
     """Source of the names in `names` that are C function definitions.
 
     One definition per name (the canonical one by `_definition_path_rank`),
@@ -4902,15 +4905,16 @@ def _function_excerpts(names: List[str], src_root: str,
                 (m.group(1), int(m.group(2))))
     blocks = []
     for name in names:
-        if len(blocks) >= _GROUND_MAX_FUNCS:
+        if len(blocks) >= max_funcs:
             break
         cands = sorted(found.get(name, ()), key=lambda c: (
             _definition_path_rank(os.path.relpath(c[0], src_root)), c[0]))
         for path, lineno in cands:
             block = _function_body_excerpt(path, lineno, src_root)
             if block:
-                if sum(len(b) for b in blocks) + len(block) \
-                        > _GROUND_MAX_EXCERPT_CHARS:
+                if labels and name in labels:
+                    block = labels[name] + "\n" + block
+                if sum(len(b) for b in blocks) + len(block) > max_chars:
                     return "\n\n".join(blocks)
                 blocks.append(block)
                 break
@@ -4946,6 +4950,66 @@ def _function_body_excerpt(path: str, lineno: int, src_root: str) -> str:
     return f"{rel}:{start + 1}:\n```c\n" + "\n".join(body) + "\n```"
 
 
+# Hooks: a reviewer names the method (`post_filter`, `pic_eoi_source`),
+# never the function bound to it. ch24's canary (2026-12-09) quoted the
+# x86 side and missed gic_v3_post_filter(), bound only by
+# `DEVMETHOD(pic_post_filter, gic_v3_post_filter)`; the writer then
+# "resolved" the EOI contradiction the wrong way. 33 functions implement
+# pic_post_filter, so the ones the draft itself names come first.
+_GROUND_MAX_HOOK_FUNCS = 3
+_GROUND_MAX_HOOK_CHARS = 5000
+
+_DEVMETHOD_BIND_RE = re.compile(r"DEVMETHOD\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)")
+_FIELD_BIND_RE = re.compile(r"\.(\w+)\s*=\s*&?([A-Za-z_]\w*)\s*[,}]")
+
+
+def _hook_implementations(names: List[str], draft: str, src_root: str,
+                          extra_search_dirs: Optional[List[str]] = None
+                          ) -> List[Tuple[str, str]]:
+    """(method, function) bindings for hook names, most draft-relevant first.
+
+    A binding counts when its method equals a name or ends in `_<name>`,
+    so `post_filter` finds `pic_post_filter`. Sources: kobj
+    `DEVMETHOD(method, fn)` and designated initializers `.field = fn`.
+    """
+    names = [n for n in names if re.fullmatch(r"[A-Za-z_]\w*", n)]
+    if not names:
+        return []
+    roots, _ = _resolve_search_roots(src_root, extra_search_dirs)
+    cmd = (
+        "grep -rHnF --include='*.c' "
+        + " ".join(f"-e {shlex.quote(n)}" for n in names) + " "
+        + " ".join(f"{shlex.quote(r)}/" for r in roots)
+        + " 2>/dev/null | grep -E 'DEVMETHOD|[.][A-Za-z_]+[ \t]*='"
+        + f" | head -c {_GREP_OUTPUT_CAP_SMALL_BYTES}"
+    )
+    try:
+        out = subprocess.run(cmd, shell=True, capture_output=True,
+                             timeout=_GREP_TIMEOUT_SEC).stdout
+    except subprocess.TimeoutExpired:
+        return []
+    found: Dict[Tuple[str, str], str] = {}
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        path, _, body = line.partition(":")
+        for rx in (_DEVMETHOD_BIND_RE, _FIELD_BIND_RE):
+            for m in rx.finditer(body):
+                method, fn = m.group(1), m.group(2)
+                if fn in ("NULL", "0") or fn == method:
+                    continue
+                if any(method == n or method.endswith("_" + n)
+                       for n in names):
+                    found.setdefault((method, fn), path)
+
+    def rank(item):
+        (method, fn), path = item
+        base = os.path.basename(path)
+        return (fn not in draft, base not in draft
+                and os.path.splitext(base)[0] not in draft,
+                _definition_path_rank(os.path.relpath(path, src_root)), fn)
+
+    return [k for k, _p in sorted(found.items(), key=rank)]
+
+
 def _revision_grounding(chapter: dict, draft: str, review: str) -> str:
     """The mention list and source excerpts for a revision prompt, or ""."""
     verdict = _extract_json(review) if isinstance(review, str) else None
@@ -4961,9 +5025,9 @@ def _revision_grounding(chapter: dict, draft: str, review: str) -> str:
             "names, change every line listed for it so they all agree. "
             "A contradiction fixed in one place and left in another is "
             "reported again in the next review.\n\n" + mentions)
+    acc_names = _review_issue_names(issues, accuracy_only=True)
     excerpts = _function_excerpts(
-        _review_issue_names(issues, accuracy_only=True), SRC_ROOT,
-        chapter.get("extra_search_dirs"))
+        acc_names, SRC_ROOT, chapter.get("extra_search_dirs"))
     if excerpts:
         parts.append(
             "## Source of Functions Named in Accuracy Issues\n\n"
@@ -4971,6 +5035,23 @@ def _revision_grounding(chapter: dict, draft: str, review: str) -> str:
             "disagree, decide from this code which one is right, and fix "
             "the wrong one. Do not settle it by wording alone; the "
             "reviewer cannot see the source either.\n\n" + excerpts)
+    binds = _hook_implementations(acc_names, draft, SRC_ROOT,
+                                  chapter.get("extra_search_dirs"))
+    if binds:
+        labels = {fn: f"`{fn}()` implements `{method}`:"
+                  for method, fn in reversed(binds)}
+        hooks = _function_excerpts(
+            [fn for _m, fn in binds], SRC_ROOT,
+            chapter.get("extra_search_dirs"),
+            max_funcs=_GROUND_MAX_HOOK_FUNCS,
+            max_chars=_GROUND_MAX_HOOK_CHARS, labels=labels)
+        if hooks:
+            parts.append(
+                "## Implementations of Hooks Named in Accuracy Issues\n\n"
+                "The reviewer names these hooks, not the functions bound "
+                "to them. These are the implementations the draft is most "
+                "likely describing; a claim about what a hook does must "
+                "match this code.\n\n" + hooks)
     return "\n\n".join(parts)
 
 
