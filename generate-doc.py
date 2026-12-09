@@ -4782,6 +4782,198 @@ replace, so a fix that silently matches nothing is caught. When every
 issue is fixed, call `final_answer(draft)`."""
 
 
+# --- Revision grounding ------------------------------------------------------
+#
+# Two failures kept chapters from converging (ch12, ch24, 2026-12-09):
+#   1. A concept is stated in several places. A revision patches the
+#      flagged sentence and leaves the others, so the next review reports
+#      the leftover as a new contradiction. ch24 failed Accuracy four
+#      rounds running on "who sends the EOI", stated in three sections.
+#   2. The reviewer has no source, so for a contradiction it can only ask
+#      the writer to "pick one", and the writer picks under step pressure.
+#      ch24 shipped "the hooks read GICC_IAR" while gic_v3_post_filter()
+#      writes EOIR1, five lines a prose-only reader cannot see.
+# The revision prompt therefore lists every draft line that mentions a
+# name the review cites, and quotes the source of the functions named in
+# Accuracy issues. Deterministic and bounded; no extra model call.
+
+_GROUND_MAX_NAMES = 8
+_GROUND_MAX_MENTIONS = 6
+_GROUND_MAX_FUNCS = 4
+_GROUND_MAX_BODY_LINES = 40
+# Total excerpt size. Four 40-line bodies measured 7-8 KB on ch12.
+_GROUND_MAX_EXCERPT_CHARS = 10000
+
+_BACKTICK_NAME_RE = re.compile(
+    r"`(?:struct\s+)?([A-Za-z_]\w*)(\([^`]*\))?`")
+_BARE_SNAKE_NAME_RE = re.compile(
+    r"(?<![\w`])([a-z][a-z0-9]*_[a-z0-9_]*[a-z0-9])(\(\))?(?![\w`])")
+
+
+def _review_issue_names(issues: List[str], accuracy_only: bool = False
+                        ) -> List[str]:
+    """Backticked identifiers the review cites, call forms first, in order."""
+    calls: List[str] = []
+    plain: List[str] = []
+    for iss in issues:
+        if not isinstance(iss, str):
+            continue
+        if accuracy_only and not re.search(r"\baccura", iss[:60], re.I):
+            continue
+        found = [(m.group(1), m.group(2) is not None)
+                 for m in _BACKTICK_NAME_RE.finditer(iss)]
+        # Reviewers also name symbols bare ("ie_post_filter's job"). Only
+        # snake_case with an underscore counts, so English words do not.
+        found += [(m.group(1), m.group(2) is not None)
+                  for m in _BARE_SNAKE_NAME_RE.finditer(iss)]
+        for name, is_call in found:
+            if len(name) < 4 or name in _FACT_CHECK_IGNORE:
+                continue
+            bucket = calls if is_call else plain
+            if name not in calls and name not in plain:
+                bucket.append(name)
+    return calls + plain
+
+
+def _draft_mentions(draft: str, names: List[str]) -> str:
+    """Per name, the section and text of each draft line mentioning it.
+
+    Names mentioned on fewer than two lines are left out: one statement
+    cannot disagree with itself.
+    """
+    lines = draft.splitlines()
+    out = []
+    for name in names:
+        pat = re.compile(rf"(?<![\w]){re.escape(name)}(?![\w])")
+        section, hits, fenced = "(top)", [], False
+        for i, ln in enumerate(lines, 1):
+            if ln.lstrip().startswith("```"):
+                fenced = not fenced
+                continue
+            if not fenced and re.match(r"#{1,6}\s", ln):
+                section = ln.lstrip("#").strip()
+                continue
+            m = pat.search(ln)
+            if m:
+                lo = max(0, m.start() - 60)
+                snippet = ln[lo:lo + 140].strip()
+                hits.append(f"  - line {i}, {section}: \"{snippet}\"")
+        if len(hits) < 2:
+            continue
+        more = len(hits) - _GROUND_MAX_MENTIONS
+        hits = hits[:_GROUND_MAX_MENTIONS]
+        if more > 0:
+            hits.append(f"  - ... and {more} more")
+        out.append(f"- `{name}`:\n" + "\n".join(hits))
+        if len(out) >= _GROUND_MAX_NAMES:
+            break
+    return "\n".join(out)
+
+
+def _function_excerpts(names: List[str], src_root: str,
+                       extra_search_dirs: Optional[List[str]] = None) -> str:
+    """Source of the names in `names` that are C function definitions.
+
+    One definition per name (the canonical one by `_definition_path_rank`),
+    capped at `_GROUND_MAX_BODY_LINES`. Names that are fields, macros or
+    types simply find no definition. A grep failure returns "".
+    """
+    names = [n for n in names if re.fullmatch(r"[A-Za-z_]\w*", n)]
+    if not names:
+        return ""
+    roots, _ = _resolve_search_roots(src_root, extra_search_dirs)
+    cmd = (
+        "grep -rHnwF --include='*.c' "
+        + " ".join(f"-e {shlex.quote(n)}" for n in names) + " "
+        + " ".join(f"{shlex.quote(r)}/" for r in roots)
+        + " 2>/dev/null | grep -E ':[0-9]+:[A-Za-z_][A-Za-z0-9_]*[ \t]*\\('"
+        + f" | head -c {_GREP_OUTPUT_CAP_SMALL_BYTES}"
+    )
+    try:
+        out = subprocess.run(cmd, shell=True, capture_output=True,
+                             timeout=_GREP_TIMEOUT_SEC).stdout
+    except subprocess.TimeoutExpired:
+        return ""
+    found: Dict[str, List[Tuple[str, int]]] = {}
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        m = re.match(r"(.+?):(\d+):([A-Za-z_]\w*)\s*\(", line)
+        if m and m.group(3) in names:
+            found.setdefault(m.group(3), []).append(
+                (m.group(1), int(m.group(2))))
+    blocks = []
+    for name in names:
+        if len(blocks) >= _GROUND_MAX_FUNCS:
+            break
+        cands = sorted(found.get(name, ()), key=lambda c: (
+            _definition_path_rank(os.path.relpath(c[0], src_root)), c[0]))
+        for path, lineno in cands:
+            block = _function_body_excerpt(path, lineno, src_root)
+            if block:
+                if sum(len(b) for b in blocks) + len(block) \
+                        > _GROUND_MAX_EXCERPT_CHARS:
+                    return "\n\n".join(blocks)
+                blocks.append(block)
+                break
+    return "\n\n".join(blocks)
+
+
+def _function_body_excerpt(path: str, lineno: int, src_root: str) -> str:
+    """The definition whose name line is `path:lineno`, or "" if a prototype."""
+    try:
+        with open(path, errors="replace") as f:
+            content = f.read()
+    except OSError:
+        return ""
+    lines = content.split("\n")
+    start = lineno - 1
+    if start >= 1 and re.match(r"[A-Za-z_][^;{}]*$", lines[start - 1]):
+        start -= 1                      # K&R return type on the line above
+    off = sum(len(x) + 1 for x in lines[:lineno - 1])
+    brace, semi = content.find("{", off), content.find(";", off)
+    if brace < 0 or (0 <= semi < brace):
+        return ""
+    end = _c_matching_brace(content, brace)
+    if end is None:
+        return ""
+    last = content.count("\n", 0, end) + 1
+    body = lines[start:last]
+    rel = os.path.relpath(path, src_root)
+    if len(body) > _GROUND_MAX_BODY_LINES:
+        cut = start + _GROUND_MAX_BODY_LINES
+        body = body[:_GROUND_MAX_BODY_LINES] + [
+            f"/* ... {last - cut} more lines: read_freebsd_source("
+            f"path='{rel}', start_line={cut + 1}) */"]
+    return f"{rel}:{start + 1}:\n```c\n" + "\n".join(body) + "\n```"
+
+
+def _revision_grounding(chapter: dict, draft: str, review: str) -> str:
+    """The mention list and source excerpts for a revision prompt, or ""."""
+    verdict = _extract_json(review) if isinstance(review, str) else None
+    issues = (verdict or {}).get("issues") or []
+    if not isinstance(issues, list) or not issues:
+        return ""
+    parts = []
+    mentions = _draft_mentions(draft, _review_issue_names(issues))
+    if mentions:
+        parts.append(
+            "## Every Place the Flagged Names Appear\n\n"
+            "When a fix changes what the draft says about one of these "
+            "names, change every line listed for it so they all agree. "
+            "A contradiction fixed in one place and left in another is "
+            "reported again in the next review.\n\n" + mentions)
+    excerpts = _function_excerpts(
+        _review_issue_names(issues, accuracy_only=True), SRC_ROOT,
+        chapter.get("extra_search_dirs"))
+    if excerpts:
+        parts.append(
+            "## Source of Functions Named in Accuracy Issues\n\n"
+            "Copied from the tree. Where the reviewer says two passages "
+            "disagree, decide from this code which one is right, and fix "
+            "the wrong one. Do not settle it by wording alone; the "
+            "reviewer cannot see the source either.\n\n" + excerpts)
+    return "\n\n".join(parts)
+
+
 def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
     """Build the revision prompt for the writer agent to fix issues."""
     # Dedent first, then fill: see "Indentation gymnastics" in
@@ -4796,6 +4988,8 @@ def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
         ## Review Feedback
 
         {review}
+
+        {grounding}
 
         ## Current Draft
 
@@ -4838,6 +5032,7 @@ def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
         explanation of changes, no diff. The reader should not see the
         review process, only the final polished chapter.
     """).format(title=chapter['title'], review=review, draft=draft,
+                grounding=_revision_grounding(chapter, draft, review),
                 edit_in_place=_EDIT_DRAFT_IN_PLACE).lstrip()
 
 
