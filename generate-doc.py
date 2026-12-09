@@ -5010,6 +5010,103 @@ def _hook_implementations(names: List[str], draft: str, src_root: str,
     return [k for k, _p in sorted(found.items(), key=rank)]
 
 
+# Registers and macros: the ch24 canary's Accuracy issue named only
+# `GICC_IAR`, and the reviewer itself prescribed "a read of GICC_IAR" as
+# the EOI. Where the name is used settles that: one read, in the dispatch
+# loop arm_gic_intr(), never in a hook.
+_GROUND_MAX_MACROS = 4
+_GROUND_MAX_USES = 6
+_MACRO_NAME_RE = re.compile(r"(?<![\w`])`?([A-Z][A-Z0-9]*_[A-Z0-9_]*[A-Z0-9])`?"
+                            r"(?![\w(])")
+
+
+def _issue_macro_names(issues: List[str]) -> List[str]:
+    """UPPER_CASE names (registers, flags, macros) cited in Accuracy issues."""
+    out: List[str] = []
+    for iss in issues:
+        if not isinstance(iss, str) or not re.search(r"\baccura", iss[:60],
+                                                     re.I):
+            continue
+        for m in _MACRO_NAME_RE.finditer(iss):
+            name = m.group(1)
+            if name not in out and name not in _FACT_CHECK_IGNORE \
+                    and not _MACRO_PREFIX_RE.match(name):
+                out.append(name)
+    return out[:_GROUND_MAX_MACROS]
+
+
+def _enclosing_function(lines: List[str], idx: int) -> str:
+    """Name of the C function whose body holds lines[idx], or ""."""
+    for j in range(idx - 1, -1, -1):
+        ln = lines[j]
+        if ln.startswith("}"):
+            return ""
+        m = re.match(r"([A-Za-z_]\w*)\s*\(", ln)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _macro_uses(names: List[str], draft: str, src_root: str,
+                extra_search_dirs: Optional[List[str]] = None) -> str:
+    """Per name, the lines that use it (not define it) and their function."""
+    if not names:
+        return ""
+    roots, _ = _resolve_search_roots(src_root, extra_search_dirs)
+    cmd = (
+        "grep -rHnw -m 20 --include='*.c' "
+        + " ".join(f"-e {shlex.quote(n)}" for n in names) + " "
+        + " ".join(f"{shlex.quote(r)}/" for r in roots)
+        + " 2>/dev/null | grep -v '#[ \t]*define'"
+        + f" | head -c {_GREP_OUTPUT_CAP_SMALL_BYTES}"
+    )
+    try:
+        out = subprocess.run(cmd, shell=True, capture_output=True,
+                             timeout=_GREP_TIMEOUT_SEC).stdout
+    except subprocess.TimeoutExpired:
+        return ""
+    hits: Dict[str, List[Tuple[str, int, str]]] = {}
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        m = re.match(r"(.+?):(\d+):(.*)$", line)
+        if not m:
+            continue
+        for n in names:
+            if re.search(rf"\b{re.escape(n)}\b", m.group(3)):
+                hits.setdefault(n, []).append(
+                    (m.group(1), int(m.group(2)), m.group(3).strip()))
+    blocks, file_cache = [], {}
+    for n in names:
+        uses = hits.get(n)
+        if not uses:
+            continue
+
+        def rank(u):
+            base = os.path.basename(u[0])
+            return (base not in draft and os.path.splitext(base)[0]
+                    not in draft,
+                    _definition_path_rank(os.path.relpath(u[0], src_root)),
+                    u[0], u[1])
+
+        uses = sorted(uses, key=rank)
+        rows = []
+        for path, lineno, text in uses[:_GROUND_MAX_USES]:
+            if path not in file_cache:
+                try:
+                    with open(path, errors="replace") as f:
+                        file_cache[path] = f.read().split("\n")
+                except OSError:
+                    file_cache[path] = []
+            fn = _enclosing_function(file_cache[path], lineno - 1)
+            where = f"in `{fn}()`" if fn else "at file scope"
+            rel = os.path.relpath(path, src_root)
+            rows.append(f"  - {rel}:{lineno} {where}: `{text[:140]}`")
+        more = len(uses) - _GROUND_MAX_USES
+        if more > 0:
+            rows.append(f"  - ... and {more} more")
+        blocks.append(f"- `{n}`:\n" + "\n".join(rows))
+    return "\n".join(blocks)
+
+
 def _revision_grounding(chapter: dict, draft: str, review: str) -> str:
     """The mention list and source excerpts for a revision prompt, or ""."""
     verdict = _extract_json(review) if isinstance(review, str) else None
@@ -5052,6 +5149,14 @@ def _revision_grounding(chapter: dict, draft: str, review: str) -> str:
                 "to them. These are the implementations the draft is most "
                 "likely describing; a claim about what a hook does must "
                 "match this code.\n\n" + hooks)
+    uses = _macro_uses(_issue_macro_names(issues), draft, SRC_ROOT,
+                       chapter.get("extra_search_dirs"))
+    if uses:
+        parts.append(
+            "## Where Registers and Macros in Accuracy Issues Are Used\n\n"
+            "Each line that uses the name, with the function it sits in. "
+            "A claim about which code reads, writes or sets one of these "
+            "must match these lines.\n\n" + uses)
     return "\n\n".join(parts)
 
 
@@ -5096,6 +5201,12 @@ def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
            paragraph unless the whole point was wrong.
         5. If the Mermaid diagram was flagged, fix only the broken edge
            or label. Do not redraw the whole diagram.
+        6. Wording the reviewer suggests ("e.g. ...", "rewrite it as
+           ...") is a proposal, not a checked fact: the reviewer cannot
+           see the source. Before you use it, check each technical claim
+           in it against the source quoted above, or with one lookup. If
+           the source disagrees, fix the issue so the draft matches the
+           source, not the suggestion.
 
         ## Step Budget
 
