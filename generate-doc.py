@@ -9033,7 +9033,7 @@ def _verify_functions(funcs: List[str], src_root: str,
     #      Blanks before `(` are allowed: ACPICA writes `AcpiWalkResources (`,
     #      and every ACPICA function ch42 (2026-12-08) cited was reported
     #      missing. Literal tab, as above.
-    return _verify_with_cache(
+    missing = _verify_with_cache(
         "func", funcs, src_root,
         pattern_template=pattern,
         shape_grep=(
@@ -9058,6 +9058,53 @@ def _verify_functions(funcs: List[str], src_root: str,
         ),
         extra_search_dirs=extra_search_dirs,
     )
+    if not missing:
+        return missing
+    # D, the DTrace language, has its own built-ins (`stringof`, `quantize()`,
+    # `printa()`) that a chapter rightly writes as calls. They live in
+    # libdtrace, not sys/, so ch12 (2026-12-09) was reported for
+    # `stringof()`. Only names already missing are dropped: one that is
+    # also a kernel function (`copyin`, `printf`) has verified above.
+    d_names = _dtrace_d_builtins(src_root)
+    return [f for f in missing if f not in d_names]
+
+
+# src_root -> names D defines itself (subroutines, aggregations, actions,
+# keyword operators), read from libdtrace so the set follows the tree.
+_D_BUILTINS_CACHE: Dict[str, frozenset] = {}
+
+_LIBDTRACE_DIR = ("cddl", "contrib", "opensolaris", "lib", "libdtrace",
+                  "common")
+
+
+def _dtrace_d_builtins(src_root: str) -> frozenset:
+    """Identifiers D provides itself, from the tree's libdtrace sources.
+
+    `dt_open.c` lists the callable identifiers (`DT_IDENT_FUNC`,
+    `DT_IDENT_AGGFUNC`, `DT_IDENT_ACTFUNC`); `dt_lex.l` holds the keyword
+    operators (`stringof`, `offsetof`, `xlate`). A tree without libdtrace
+    yields an empty set, so the function check behaves as before.
+    """
+    if src_root in _D_BUILTINS_CACHE:
+        return _D_BUILTINS_CACHE[src_root]
+    base = os.path.join(src_root, *_LIBDTRACE_DIR)
+    names: set = set()
+    try:
+        with open(os.path.join(base, "dt_open.c"), errors="replace") as f:
+            names.update(re.findall(
+                r'^\{\s*"([A-Za-z_]\w*)"\s*,\s*'
+                r'DT_IDENT_(?:FUNC|AGGFUNC|ACTFUNC)\b', f.read(), re.M))
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(base, "dt_lex.l"), errors="replace") as f:
+            names.update(re.findall(
+                r"^<S0>([a-z_]+)\s+return \(DT_TOK_[A-Z_]+\);",
+                f.read(), re.M))
+    except OSError:
+        pass
+    _D_BUILTINS_CACHE[src_root] = frozenset(names)
+    return _D_BUILTINS_CACHE[src_root]
 
 
 # --- Kernel-config options -------------------------------------------------
