@@ -5742,6 +5742,7 @@ _FACT_ISSUE_LABELS = (
     ("func_sigs_mismatch", "signature arity mismatches"),
     ("kernel_options_not_found", "missing kernel options"),
     ("dtrace_probes_not_found", "missing dtrace probes"),
+    ("fbt_modules_wrong", "wrong fbt modules"),
     ("malloc_tags_not_found", "missing malloc tags"),
     ("sysctls_not_found", "suspect sysctl OIDs"),
 )
@@ -9318,6 +9319,165 @@ def _verify_dtrace_probes(probes: List[Tuple[str, str]],
     return not_found
 
 
+# --- fbt probe modules -------------------------------------------------------
+#
+# The middle field of an `fbt` probe is the kernel file the function is
+# compiled into: `kernel` for code linked into the kernel, else the KLD
+# name. ch12 (GEOM, 2026-12-08) shipped `fbt:geom:g_io_request:entry`, but
+# geom_io.c is `standard` in sys/conf/files, so the probe is
+# `fbt:kernel:g_io_request:entry` and the printed one-liners match nothing.
+# Neither the reviewer nor the SDT check could see it.
+
+_FBT_PROBE_RE = re.compile(
+    r"(?<![\w:])fbt:([A-Za-z_][\w.-]*):([A-Za-z_]\w*):(?:entry|return)\b")
+
+# (src_root) -> (paths listed in sys/conf/files*,
+#               source basename -> [(KMOD, source dirs or None)])
+_FBT_BUILD_CACHE: Dict[str, Tuple[set, Dict[str, list]]] = {}
+
+
+def _extract_fbt_probes(text: str) -> List[Tuple[str, str]]:
+    """(module, function) pairs of `fbt` probes that name both fields."""
+    return sorted({(m.group(1), m.group(2))
+                   for m in _FBT_PROBE_RE.finditer(text)})
+
+
+def _fbt_build_map(src_root: str) -> Tuple[set, Dict[str, list]]:
+    """Which sources are built into the kernel, and into which modules.
+
+    A module source is recorded with the sys/-relative directories its
+    Makefile's `.PATH` names, so a basename shared by unrelated modules
+    (the wireless drivers' own `pci.c`) does not count for
+    sys/dev/pci/pci.c. `None` means a `.PATH` used a variable this cannot
+    resolve, and the basename alone then decides (accept, not flag).
+    """
+    if src_root in _FBT_BUILD_CACHE:
+        return _FBT_BUILD_CACHE[src_root]
+    sys_root = os.path.join(src_root, "sys")
+    in_kernel: set = set()
+    for f in glob.glob(os.path.join(sys_root, "conf", "files*")):
+        with open(f, errors="replace") as fh:
+            for line in fh:
+                if line[:1] in " \t#\n" or not line.strip():
+                    continue
+                tok = line.split(None, 1)[0]
+                if tok.endswith(".c"):
+                    in_kernel.add(tok)
+    by_src: Dict[str, list] = {}
+    for root, _dirs, files in os.walk(os.path.join(sys_root, "modules")):
+        if "Makefile" not in files:
+            continue
+        with open(os.path.join(root, "Makefile"), errors="replace") as fh:
+            text = fh.read().replace("\\\n", " ")
+        km = re.search(r"^KMOD\s*\??=\s*([A-Za-z_][\w.-]*)\s*$", text, re.M)
+        if not km:
+            continue
+        kmod = km.group(1)
+        # Variables the Makefile sets itself (`DEVRTW88DIR=`), over the
+        # standard ones. Anything still holding `$` stays unresolved.
+        env = {"SRCTOP": src_root, "SYSDIR": sys_root, "S": sys_root,
+               ".CURDIR": root, "KMOD": kmod}
+        for name, val in re.findall(
+                r"^([A-Za-z_][\w]*)\s*\??=\s*(\S+)\s*$", text, re.M):
+            env.setdefault(name, val)
+
+        def _expand(d: str) -> str:
+            for _ in range(5):
+                d = re.sub(r"\$\{([\w.]+)\}|\$([A-Za-z])",
+                           lambda m: env.get(m.group(1) or m.group(2),
+                                             m.group(0)), d)
+            return d
+
+        dirs: Optional[set] = {os.path.relpath(root, sys_root)}
+        for line in re.findall(r"^\.PATH[^:\n]*:(.*)$", text, re.M):
+            for d in line.split():
+                d = _expand(d)
+                if "$" in d:
+                    dirs = None
+                    break
+                if dirs is not None:
+                    dirs.add(os.path.relpath(os.path.normpath(
+                        os.path.join(root, d)), sys_root))
+            if dirs is None:
+                break
+        for line in re.findall(r"^SRCS[^=\n]*=(.*)$", text, re.M):
+            for tok in line.split():
+                tok = tok.replace("${KMOD}", kmod)
+                if tok.endswith(".c"):
+                    by_src.setdefault(os.path.basename(tok), []).append(
+                        (kmod, dirs))
+    _FBT_BUILD_CACHE[src_root] = (in_kernel, by_src)
+    return in_kernel, by_src
+
+
+def _fbt_function_files(funcs: List[str], src_root: str) -> Dict[str, set]:
+    """Map each function to the sys/-relative .c files defining it.
+
+    Only FreeBSD-style definitions count (name at column 0, return type on
+    the line above). A function found nowhere is left out: the function
+    verifier reports it, and this check has nothing to say about it.
+    """
+    names = [f for f in funcs if re.fullmatch(r"[A-Za-z_]\w*", f)]
+    sys_root = os.path.join(src_root, "sys")
+    if not names or not os.path.isdir(sys_root):
+        return {}
+    cmd = (
+        "grep -rHwF --include='*.c' "
+        + " ".join(f"-e {shlex.quote(n)}" for n in names)
+        + f" {shlex.quote(sys_root)}/ 2>/dev/null | "
+        + "grep -E ':[A-Za-z_][A-Za-z0-9_]*[ \t]*\\(' | "
+        + f"head -c {_GREP_OUTPUT_CAP_SMALL_BYTES}"
+    )
+    try:
+        out = subprocess.run(cmd, shell=True, capture_output=True,
+                             timeout=_GREP_TIMEOUT_SEC).stdout
+    except subprocess.TimeoutExpired:
+        return {}
+    found: Dict[str, set] = {}
+    wanted = set(names)
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        path, _, body = line.partition(":")
+        m = re.match(r"([A-Za-z_]\w*)\s*\(", body)
+        if m and m.group(1) in wanted:
+            found.setdefault(m.group(1), set()).add(
+                os.path.relpath(path, sys_root))
+    return found
+
+
+def _verify_fbt_modules(probes: List[Tuple[str, str]],
+                        src_root: str) -> List[str]:
+    """Report `fbt` probes whose module field cannot hold the function.
+
+    Each finding reads "`fbt:M:F` → module is `X`" (or "one of ..."). An
+    unknown function, or a grep failure, yields no finding: this checks
+    module names only, and must not invent one it cannot back.
+    """
+    if not probes:
+        return []
+    files = _fbt_function_files(sorted({f for _m, f in probes}), src_root)
+    if not files:
+        return []
+    in_kernel, by_src = _fbt_build_map(src_root)
+    wrong = []
+    for module, func in probes:
+        if func not in files:
+            continue
+        valid = set()
+        for rel in files[func]:
+            if rel in in_kernel:
+                valid.add("kernel")
+            for kmod, dirs in by_src.get(os.path.basename(rel), ()):
+                if dirs is None or os.path.dirname(rel) in dirs:
+                    valid.add(kmod)
+        if not valid or module in valid:
+            continue
+        right = sorted(valid)
+        where = (f"`{right[0]}`" if len(right) == 1 else
+                 "one of " + ", ".join(f"`{v}`" for v in right))
+        wrong.append(f"`fbt:{module}:{func}` → module is {where}")
+    return wrong
+
+
 # --- MALLOC_DEFINE / MALLOC_DECLARE tags -----------------------------------
 #
 # Writers reach for `M_FOO` malloc tags as a way to make a section feel
@@ -11256,6 +11416,8 @@ def fact_check_draft(draft: str, src_root: str,
           writer pulled a 2022-era signature from training data.
         - 'kernel_options_not_found': list of unverifiable kernel-config options
         - 'dtrace_probes_not_found': list of unverifiable DTrace SDT probes
+        - 'fbt_modules_wrong': `fbt:M:F` probes whose module M cannot
+          hold F, each with the right module
         - 'malloc_tags_not_found': list of unverifiable MALLOC_DEFINE tags
         - 'sysctls_not_found': list of sysctl OID paths not found as resolved
           nodes in the codebase-memory-mcp graph. Sysctl OIDs are the one
@@ -11297,6 +11459,7 @@ def fact_check_draft(draft: str, src_root: str,
     sig_claims = _extract_function_signatures(fact_text)
     kernel_options = _extract_kernel_options(fact_text)
     dtrace_probes = _extract_dtrace_probes(fact_text)
+    fbt_probes = _extract_fbt_probes(fact_text)
     malloc_tags = _extract_malloc_tags(fact_text)
     sysctls = _extract_sysctls(fact_text)
     # Readability, not existence: terms used in prose with no definition
@@ -11343,6 +11506,7 @@ def fact_check_draft(draft: str, src_root: str,
     )
     kernel_options_missing = _verify_kernel_options(kernel_options, src_root)
     dtrace_probes_missing = _verify_dtrace_probes(dtrace_probes, src_root)
+    fbt_modules_wrong = _verify_fbt_modules(fbt_probes, src_root)
     malloc_tags_missing = _verify_malloc_tags(malloc_tags, src_root)
     # Sysctl OIDs are verified against the codebase-memory-mcp graph, not
     # grep (the dotted path is never a literal in the source). No-ops to an
@@ -11361,6 +11525,7 @@ def fact_check_draft(draft: str, src_root: str,
         'func_sigs_mismatch': sig_mismatches,
         'kernel_options_not_found': kernel_options_missing,
         'dtrace_probes_not_found': dtrace_probes_missing,
+        'fbt_modules_wrong': fbt_modules_wrong,
         'malloc_tags_not_found': malloc_tags_missing,
         'sysctls_not_found': sysctls_missing,
         # Readability findings. Deliberately NOT in `total_issues`: that
@@ -11382,6 +11547,7 @@ def fact_check_draft(draft: str, src_root: str,
                          len(sig_mismatches) +
                          len(kernel_options_missing) +
                          len(dtrace_probes_missing) +
+                         len(fbt_modules_wrong) +
                          len(malloc_tags_missing) +
                          len(sysctls_missing)),
     }
@@ -11520,6 +11686,15 @@ def _build_fact_check_prompt(chapter: dict, draft: str, facts: dict) -> str:
             f"{', '.join(facts['dtrace_probes_not_found'])}. "
             f"These appear hallucinated — remove the claim or replace "
             f"with a real probe (grep for `SDT_PROBE_DEFINE` in sys/)."
+        )
+    if facts.get('fbt_modules_wrong'):
+        issues.append(
+            f"DTrace fbt probes name the wrong module: "
+            f"{', '.join(facts['fbt_modules_wrong'])}. The middle field of "
+            f"an fbt probe is the file the function is compiled into: "
+            f"`kernel` for code linked into the kernel, else the module "
+            f"name. Replace the module field with the one given; leave "
+            f"the rest of the probe unchanged."
         )
     if facts.get('malloc_tags_not_found'):
         issues.append(
