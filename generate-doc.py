@@ -3973,6 +3973,125 @@ def build_chapter_prompt(chapter: dict) -> str:
     ).lstrip()
 
 
+# --- Reviewer grounding ------------------------------------------------------
+#
+# The revision grounding (`_revision_grounding`) only helps with what a
+# review flags. The ch24 canaries (2026-12-09) were both approved 8/8 while
+# saying the GIC hooks read GICC_IAR to perform the EOI; in one, no review
+# ever flagged it. So the reviewer also gets source, keyed on the names the
+# draft itself relies on across several sections, which is where
+# contradictions and wrong mechanism claims sit. Same helpers and caps as
+# the revision grounding; rebuilt from the current draft every round.
+
+_REVIEW_GROUND_FUNCS = 4
+_REVIEW_GROUND_MACROS = 8
+_REVIEW_GROUND_USES = 3
+_REGISTER_NAME = r"[A-Z][A-Z0-9]*_[A-Z0-9_]*[A-Z0-9]"
+_ACCESS_VERB = (r"\b(?:[Rr]ead|[Rr]eads|[Rr]eading|[Ww]rite|[Ww]rites|"
+                 r"[Ww]riting|[Ww]ritten)\b(?!-)")   # not "read-only"
+# Sysctl declaration macros: "read-only" flags, thousands of uses, never a
+# register claim.
+_REVIEW_GROUND_SKIP_PREFIXES = ("SYSCTL_", "CTLFLAG_")
+# A verb, up to 90 chars without a sentence break or another verb, then a
+# register. The register is case-sensitive: a case-insensitive first try
+# matched lowercase field names (v_mount, um_devvp) and nothing else.
+_ACCESS_CLAIM_RE = re.compile(
+    rf"({_ACCESS_VERB})((?:(?!{_ACCESS_VERB})[^.;]){{0,90}}?)`?"
+    rf"({_REGISTER_NAME})`?(?![\w(])")
+_REVIEW_GROUND_FUNC_CHARS = 6000
+_REVIEW_GROUND_CANDIDATES = 12
+
+
+def _review_grounding_names(draft: str) -> Tuple[List[str], List[str],
+                                                  List[str]]:
+    """(functions, other identifiers, UPPER_CASE names) the draft uses in
+    prose in two or more sections, most widely used first."""
+    sections: Dict[str, set] = {}
+    calls: set = set()
+    section, fenced = "(top)", False
+    for ln in draft.splitlines():
+        if ln.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if re.match(r"#{1,6}\s", ln):
+            section = ln.lstrip("#").strip()
+            continue
+        for m in _BACKTICK_NAME_RE.finditer(ln):
+            name = m.group(1)
+            if len(name) < 4 or name in _FACT_CHECK_IGNORE:
+                continue
+            sections.setdefault(name, set()).add(section)
+            if m.group(2) is not None:
+                calls.add(name)
+    ranked = sorted((n for n, secs in sections.items() if len(secs) >= 2),
+                    key=lambda n: (-len(sections[n]), n))
+    # A register named next to "read"/"write" is an access claim, the shape
+    # of ch24's GICC_IAR error. Those come first whatever their count: the
+    # GICC_IAR sentence was the register's only mention.
+    accessed = []
+    prose = " ".join(_mask_fenced_blocks(draft).split())
+    for m in _ACCESS_CLAIM_RE.finditer(prose):
+        if not re.search(_REGISTER_NAME, m.group(2)) \
+                and m.group(3) not in accessed:
+            accessed.append(m.group(3))
+    upper = accessed + [n for n in ranked if n not in accessed
+                        and _MACRO_NAME_RE.fullmatch(n)]
+    upper = [n for n in upper if n not in _FACT_CHECK_IGNORE
+             and not _MACRO_PREFIX_RE.match(n)
+             and not n.startswith(_REVIEW_GROUND_SKIP_PREFIXES)]
+    funcs = [n for n in ranked if n in calls]
+    other = [n for n in ranked if n not in calls and n not in upper
+             and re.fullmatch(r"[a-z][a-z0-9]*_[a-z0-9_]+", n)]
+    k = _REVIEW_GROUND_CANDIDATES
+    return funcs[:k], other[:k], upper[:_REVIEW_GROUND_MACROS]
+
+
+def _review_source_block(chapter: dict, draft: str) -> str:
+    """Source for the names the draft relies on most, or ""."""
+    funcs, other, upper = _review_grounding_names(draft)
+    extra = chapter.get("extra_search_dirs")
+    parts = []
+    ex = _function_excerpts(funcs, SRC_ROOT, extra,
+                            max_funcs=_REVIEW_GROUND_FUNCS,
+                            max_chars=_REVIEW_GROUND_FUNC_CHARS)
+    if ex:
+        parts.append("### Functions\n\n" + ex)
+    # Only implementations the draft itself names (function or file): with
+    # no issue to anchor them, `intr_handler` otherwise pulled a cxgb PHY
+    # handler into ch24.
+    binds = [(m, fn) for m, fn in
+             _hook_implementations(other, draft, SRC_ROOT, extra)
+             if fn in draft]
+    if binds:
+        labels = {fn: f"`{fn}()` implements `{method}`:"
+                  for method, fn in reversed(binds)}
+        hooks = _function_excerpts(
+            [fn for _m, fn in binds], SRC_ROOT, extra,
+            max_funcs=_GROUND_MAX_HOOK_FUNCS,
+            max_chars=_GROUND_MAX_HOOK_CHARS, labels=labels)
+        if hooks:
+            parts.append("### Functions bound to hooks the draft names\n\n"
+                         + hooks)
+    uses = _macro_uses(upper, draft, SRC_ROOT, extra,
+                       max_uses=_REVIEW_GROUND_USES)
+    if uses:
+        parts.append("### Where registers and macros are used\n\n" + uses)
+    if not parts:
+        return ""
+    return (
+        "## Source for Names This Draft Relies On\n\n"
+        "Copied from the tree, for the names the draft uses across several "
+        "sections. When the draft says what one of these does (which "
+        "function calls it, which code reads or writes a register, what a "
+        "hook implementation does), check that sentence against this code. "
+        "A sentence the code contradicts is an Accuracy FAIL: quote the "
+        "sentence and the source line. Names not shown here stay "
+        "unverifiable, as before.\n\n" + "\n\n".join(parts) + "\n"
+    )
+
+
 def build_review_prompt(chapter: dict, draft: str) -> str:
     """Build the review prompt for the reviewer agent."""
     questions = chapter.get("key_questions", [])
@@ -4312,6 +4431,7 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
         {verified_block}
         {symbol_block}
         {macro_block}
+        {review_source_block}
         {jargon_block}
         {scope_guard_block}
         ## How You Operate (Sandbox Rules)
@@ -4356,7 +4476,9 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
            Accuracy when an item is in any missing list AND the draft
            cites it as a real FreeBSD entity; PASS Accuracy when every
            cited symbol/option/probe/tag is either verified or
-           unverifiable (not in any list).
+           unverifiable (not in any list). Also FAIL Accuracy when a
+           draft sentence contradicts the code quoted in "Source for
+           Names This Draft Relies On"; quote both.
 
         3. **Source Coverage** — Are the expected source files examined and
            discussed? Not just listed — actually explained with code snippets.
@@ -4449,7 +4571,8 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
         **No hedges.** You do NOT have a source-tree tool of your own.
         Your ground truth is the "Verified Source Paths", "Verified
         Symbols", and "Verified Macros & Tags" blocks above (plus their
-        "missing" counterparts). If a path / symbol / option / probe /
+        "missing" counterparts), and the code in "Source for Names This
+        Draft Relies On" when it is present. If a path / symbol / option / probe /
         tag is on neither list, that is a NON-FINDING — do NOT raise
         it. Forbidden issue shapes (omit them entirely):
         - "Verify that <symbol> is the correct name — FreeBSD may use
@@ -4462,9 +4585,12 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
           Verified Macros & Tags lists.
         Raise an issue ONLY when (a) a path / symbol / option / probe /
         tag appears in a "missing" list above and the draft cites it as
-        real, or (b) you can point to something INSIDE the draft that
-        contradicts another part of the draft. The writer should be
-        able to action every issue without guessing.
+        real, (b) you can point to something INSIDE the draft that
+        contradicts another part of the draft, or (c) a draft sentence
+        contradicts the code in "Source for Names This Draft Relies
+        On". When (b) is about code shown there, say which side the
+        code supports. The writer should be able to action every issue
+        without guessing.
     """).format(
         title=chapter['title'],
         question_text=question_text,
@@ -4472,6 +4598,7 @@ def build_review_prompt(chapter: dict, draft: str) -> str:
         verified_block=verified_block,
         symbol_block=symbol_block,
         macro_block=macro_block,
+        review_source_block=_review_source_block(chapter, draft),
         jargon_block=jargon_block,
         scope_guard_block=scope_guard_block,
         mermaid_criterion=mermaid_criterion,
@@ -5048,7 +5175,8 @@ def _enclosing_function(lines: List[str], idx: int) -> str:
 
 
 def _macro_uses(names: List[str], draft: str, src_root: str,
-                extra_search_dirs: Optional[List[str]] = None) -> str:
+                extra_search_dirs: Optional[List[str]] = None,
+                max_uses: int = _GROUND_MAX_USES) -> str:
     """Per name, the lines that use it (not define it) and their function."""
     if not names:
         return ""
@@ -5089,7 +5217,7 @@ def _macro_uses(names: List[str], draft: str, src_root: str,
 
         uses = sorted(uses, key=rank)
         rows = []
-        for path, lineno, text in uses[:_GROUND_MAX_USES]:
+        for path, lineno, text in uses[:max_uses]:
             if path not in file_cache:
                 try:
                     with open(path, errors="replace") as f:
@@ -5100,7 +5228,7 @@ def _macro_uses(names: List[str], draft: str, src_root: str,
             where = f"in `{fn}()`" if fn else "at file scope"
             rel = os.path.relpath(path, src_root)
             rows.append(f"  - {rel}:{lineno} {where}: `{text[:140]}`")
-        more = len(uses) - _GROUND_MAX_USES
+        more = len(uses) - max_uses
         if more > 0:
             rows.append(f"  - ... and {more} more")
         blocks.append(f"- `{n}`:\n" + "\n".join(rows))
