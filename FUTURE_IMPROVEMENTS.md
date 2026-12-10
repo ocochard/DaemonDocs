@@ -3018,6 +3018,7 @@ Tests: `test_revision_grounding.py`, `test_revision_hook_impls.py`,
 | baseline (zbook) | before `ae75afe` | 7, 7, 7, 7 | UNVERIFIED | present |
 | canary 1 | `ae75afe` | 6, 6, 8 | approved, fact-check clean | present, reworded to the reviewer's version |
 | canary 2 | `902ef6d` | 7, 7, 8 | approved, fact-check clean | present, unchanged |
+| canary 3 | `885ee56` | 6, 7, 7, 7 | UNVERIFIED, fact-check clean | present, plus a new false claim (see below) |
 
 What the canaries show:
 
@@ -3085,9 +3086,44 @@ real symbols, so every existence verifier passes. Directions:
   `pic_eoi_source()` sit in different sentences, and the last is a
   cross-architecture analogy ("the arm64 equivalent of"). Scoring by
   sentence misses it, and scoring by paragraph flags every such analogy.
-- **Give the reviewer the same grounding**, keyed on the names the draft
-  uses in its mechanism sections rather than on issues the reviewer has
-  not raised yet. It costs reviewer context on every round.
+- **[SHIPPED `885ee56`, MEASURED 2026-12-10: mixed] Give the reviewer the
+  same grounding.** `_review_source_block` adds "Source for Names This
+  Draft Relies On" to every review prompt: excerpts of functions the draft
+  calls in two or more prose sections, implementations of hooks the draft
+  names, and the uses of registers it pairs with "read"/"write" (first,
+  even if mentioned once; `GICC_IAR` had a single mention) or uses across
+  sections. Caps: 4 functions, 3 hooks, 8 registers × 3 uses. On ch24 it
+  added 6.8 KB to an 85 KB prompt and 6.2 s of grep per round. Two
+  filters came from real noise: a hook implementation must be named in
+  the draft (`intr_handler` pulled in a cxgb PHY handler), and "read-only"
+  and `SYSCTL_*`/`CTLFLAG_*` are not access claims.
+
+  Canary 3 (table above) is the first run where a review flagged the
+  `GICC_IAR` sentence unprompted, citing the uses in `arm_gic_intr()`, and
+  where other Accuracy issues were checked against quoted code (the
+  `IH_MPSAFE` contradiction and the `ie_active` bracketing were both
+  fixed). The passage still ended worse:
+  - **The reviewer invented the explanation.** It said `GICC_IAR` belongs
+    to "the 32-bit ARM driver". `sys/conf/files.arm64:17` builds
+    `arm/arm/gic.c` as `standard`, so it is the arm64 GICv2 driver too.
+    The block carries uses, not build placement, so the model filled the
+    gap, and rule 6 did not stop the writer adopting it.
+  - **The real error survived.** The text still says the IAR read "clears
+    the active state" and is "the arm64 equivalent of `pic_eoi_source()`".
+  - **Pipeline wording leaked into the chapter**: "The register-usage
+    data in this tree places the explicit read of that register...". The
+    grounding blocks need an instruction not to quote or cite them.
+  - **A true claim was deleted.** Review 2 failed Accuracy on
+    `PIC_ACTIVATE_INTR()` from the pre-validated missing-functions list.
+    It is a kobj wrapper that makeobjops generates from
+    `sys/kern/pic_if.m:94`, so no source line defines it. Fixed in
+    `f70a73a` (generated `INTERFACE_METHOD` names verify; 1212 in the tree).
+
+  Net: source in either prompt makes both models find more real defects,
+  but when the right explanation needs a fact the excerpts do not carry,
+  both supply one and pass it on. Kept for now; one run is not evidence
+  of a net gain. Open: the anti-leak instruction, and build placement
+  (`sys/conf/files*`) for files the excerpts quote.
 - **Measure before trusting any of it.** Rerun from the same draft
   several times per arm, on one endpoint, before reading grades.
 
