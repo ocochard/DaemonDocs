@@ -5335,6 +5335,13 @@ def build_revision_prompt(chapter: dict, draft: str, review: str) -> str:
            in it against the source quoted above, or with one lookup. If
            the source disagrees, fix the issue so the draft matches the
            source, not the suggestion.
+        7. The review and the sections above it (flagged-name mentions,
+           source excerpts, hook implementations, register uses) are
+           working notes for you, not part of the chapter. Never cite or
+           describe them in the draft: no "the register-usage data", "the
+           source quoted above", "the reviewer", "in this tree's data".
+           State the fact itself and cite the source file and line, as
+           the rest of the chapter does.
 
         ## Step Budget
 

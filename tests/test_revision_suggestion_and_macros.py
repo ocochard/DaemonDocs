@@ -71,6 +71,11 @@ try:
           "is a proposal, not a checked fact" in p
           and "source, not the suggestion" in p, p[-1500:])
 
+    check("task forbids citing the working notes in the chapter "
+          "(canary 3 leaked 'The register-usage data in this tree')",
+          "working notes for you, not part of the chapter" in p
+          and '"the register-usage data"' in p, p[-1500:])
+
     print("2) names")
     issues = ["Accuracy (blocking): EOI is a read of GICC_IAR; see "
               "`PIC_EOI`.", "Clarity: explain MSI_INTEL_ADDR_BASE."]
