@@ -3062,14 +3062,29 @@ DTrace paragraphs were corrected by hand, with the evidence from
 8/8 approval with a clean fact-check is not evidence that a chapter's
 mechanism claims (which code reads, writes or sets what) are true. This
 is the same class as Step 4 above, one level down: the claim names
-real symbols, so every existence verifier passes. Directions, none
-prototyped:
+real symbols, so every existence verifier passes. Directions:
 
-- **Pre-review register-access check.** Find sentences that pair an
-  UPPER_CASE register name with "read"/"write"/"clears"/"sets", and
-  compare them with the accessor at each use (`gic_c_read_4` versus
-  `gic_c_write_4`, `gic_icc_read` versus `gic_icc_write`). This would
-  have caught the `GICC_IAR` claim deterministically.
+- **[MEASURED, NEGATIVE 2026-12-10] Register read/write check.** The
+  idea: find prose that pairs an UPPER_CASE register with "read" or
+  "write", and compare it with the accessor at each use (`gic_c_read_4`
+  versus `gic_c_write_4`). An earlier version of this entry said it would
+  have caught the `GICC_IAR` claim. **It would not**: `GICC_IAR` really is
+  read (`gic_c_read_4(sc, GICC_IAR)`). The false part was *which code*
+  reads it and what the read does: the draft has the hooks reading it to
+  perform the EOI, while only the dispatch loop `arm_gic_intr()` reads it
+  and the EOI is the `EOIR` write in `post_filter`. A prototype over all
+  43 chapters plus both canary outputs found 65 register access claims
+  and **0** contradictions. Its first run, with a case-insensitive
+  pattern, flagged four lowercase field names (`siginfo_t`, `v_mount`,
+  `um_devvp`, `pm_value`), all noise. Not built: it would be a verifier
+  that always passes.
+- **Register-to-function association** is what the `GICC_IAR` case
+  actually needs: a sentence says register R is used by function or hook
+  F, so check that R's uses sit in F or in the functions bound to F. No
+  precise version is known. In ch24 the register, "the hooks" and
+  `pic_eoi_source()` sit in different sentences, and the last is a
+  cross-architecture analogy ("the arm64 equivalent of"). Scoring by
+  sentence misses it, and scoring by paragraph flags every such analogy.
 - **Give the reviewer the same grounding**, keyed on the names the draft
   uses in its mechanism sections rather than on issues the reviewer has
   not raised yet. It costs reviewer context on every round.
