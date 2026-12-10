@@ -64,6 +64,16 @@ check("banner removed", "UNVERIFIED DRAFT" not in d)
 check("footer removed", mod._GENERATED_FOOTER_MARK not in d)
 check("body kept", BODY.strip() in d)
 
+NOTE = ("> **Review note (2026-12-09).** The reviewer never approved this "
+        "chapter.\n> Corrected by hand against the source.\n\n")
+QUOTE = "> A quoted comment from the source stays.\n\n"
+noted = "# Test Chapter\n" + NAV + "\n" + NOTE + QUOTE + BODY + FOOTER
+dn = mod._load_existing_draft(noted)
+check("hand-written review note removed (ch24, 2026-12-09)",
+      "Review note" not in dn and "Corrected by hand" not in dn, dn[:200])
+check("an ordinary blockquote is kept", QUOTE.strip() in dn, dn[:200])
+check("body kept after the note", BODY.strip() in dn)
+
 print("1b) linker links are undone")
 LINKED = ("# T\n\n## Quick Summary\n\nA [slab](#glossary) holds items; see "
           "[vnode](../../sys/fs/README.md#glossary). Call "

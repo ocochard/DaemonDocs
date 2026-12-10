@@ -6154,6 +6154,12 @@ def _print_fact_issues(facts: dict) -> None:
 _UNVERIFIED_BANNER_RE = re.compile(
     r"^> ⚠ \*\*UNVERIFIED DRAFT\*\*.*(?:\n(?!\n).*)*\n?\n?", re.MULTILINE)
 
+# A hand-written note that replaces the banner once a chapter is corrected
+# by hand (ch24, 2026-12-09). It is about the review history, not the
+# subsystem, so a reloaded draft must not hand it to the reviewer as text.
+_REVIEW_NOTE_RE = re.compile(
+    r"^> \*\*Review note \(.*(?:\n(?!\n).*)*\n?\n?", re.MULTILINE)
+
 
 # Links the nav linkers add on write; undone when a shipped chapter is
 # loaded back as a draft (improve mode). In ch7 (2026-12-08) the reviewer
@@ -6197,10 +6203,12 @@ def _load_existing_draft(text: str) -> str:
 
     Removes the navigation block, the links the nav linkers inserted, the
     UNVERIFIED banner and the provenance footer; all are rebuilt on write.
+    A hand-written review note is removed too, and is not rebuilt.
     """
     text = _strip_existing_nav_block(text)
     text = _unlink_linker_output(text)
     text = _UNVERIFIED_BANNER_RE.sub("", text)
+    text = _REVIEW_NOTE_RE.sub("", text)
     cut = text.rfind("\n---\n\n> " + _GENERATED_FOOTER_MARK)
     if cut >= 0:
         text = text[:cut]
