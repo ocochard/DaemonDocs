@@ -9589,7 +9589,51 @@ def _verify_functions(funcs: List[str], src_root: str,
     # `stringof()`. Only names already missing are dropped: one that is
     # also a kernel function (`copyin`, `printf`) has verified above.
     d_names = _dtrace_d_builtins(src_root)
-    return [f for f in missing if f not in d_names]
+    missing = [f for f in missing if f not in d_names]
+    if not missing:
+        return missing
+    # kobj method wrappers are generated at build time from `.m` interface
+    # files (`INTERFACE pic;` + `METHOD int activate_intr {` gives
+    # PIC_ACTIVATE_INTR()), so no source line defines them. ch24's canary
+    # 3 (2026-12-10) had a true PIC_ACTIVATE_INTR() claim reported missing.
+    kobj = _kobj_generated_names(src_root, extra_search_dirs)
+    return [f for f in missing if f not in kobj]
+
+
+# (src_root, extra dirs) -> names makeobjops generates from `.m` files.
+_KOBJ_NAMES_CACHE: Dict[Tuple[str, str], frozenset] = {}
+_KOBJ_INTERFACE_RE = re.compile(r"^[ \t]*INTERFACE[ \t]+([A-Za-z_]\w*)",
+                                re.MULTILINE)
+
+
+def _kobj_generated_names(src_root: str,
+                          extra_search_dirs: Optional[List[str]] = None
+                          ) -> frozenset:
+    """`INTERFACE_METHOD` names (upper case) for every kobj method declared
+    in a `.m` file under the search roots. Empty if none can be read."""
+    roots, suffix = _resolve_search_roots(src_root, extra_search_dirs)
+    key = (src_root, suffix)
+    if key in _KOBJ_NAMES_CACHE:
+        return _KOBJ_NAMES_CACHE[key]
+    names: set = set()
+    for root in roots:
+        for dirpath, _dirs, files in os.walk(root):
+            for fn in files:
+                if not fn.endswith(".m"):
+                    continue
+                try:
+                    with open(os.path.join(dirpath, fn),
+                              errors="replace") as f:
+                        content = f.read()
+                except OSError:
+                    continue
+                iface = _KOBJ_INTERFACE_RE.search(content)
+                if not iface:
+                    continue
+                for m in _KOBJ_METHOD_RE.finditer(content):
+                    names.add(f"{iface.group(1)}_{m.group(1)}".upper())
+    _KOBJ_NAMES_CACHE[key] = frozenset(names)
+    return _KOBJ_NAMES_CACHE[key]
 
 
 # src_root -> names D defines itself (subroutines, aggregations, actions,
