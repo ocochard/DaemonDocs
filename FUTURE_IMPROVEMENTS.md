@@ -2975,9 +2975,111 @@ The single highest-value fix in this whole section is (1): it is a
 handful of lines, it needs no prompt edit, and it closes the only
 failure mode here that makes the pipeline argue against true prose.
 
+### [PARTIALLY DONE, shipped 2026-12-09] Contradictions did not converge, and approval certified mechanism claims nobody flagged
+
+Observed 2026-12-08/09 on the second improve pass. ch24 (interrupts)
+graded 7/8 in all four rounds and ch12 (GEOM) 5, 7, 7, 7, each time
+blocked on Accuracy, and each round on a *different* internal
+contradiction. Two causes, both confirmed by reading the logs and the
+source:
+
+1. **A concept is stated in several places, and a revision patches one.**
+   "Who sends the EOI" appeared in three ch24 sections, "at most one
+   consumer" in three ch12 sections. Draft-in-place editing fixes the
+   flagged sentence, the others keep the old version, and the next review
+   reports the leftover as a new contradiction.
+2. **The reviewer cannot see source, so it can only ask the writer to
+   "pick one".** The writer then picks by wording, under step pressure.
+
+**Shipped** (all in `_revision_grounding`, called from
+`build_revision_prompt`; deterministic, no extra model call, capped):
+
+- `ae75afe`: a mention list (every draft line naming a flagged
+  identifier, with its section; names said once are skipped) and source
+  excerpts of the functions named in Accuracy issues.
+- `db6f18e`: hook mapping. Reviewers name the hook (`post_filter`,
+  `pic_eoi_source`), never the function bound to it, so
+  `DEVMETHOD(method, fn)` and `.field = fn` bindings are resolved and the
+  implementations the draft names are quoted first (33 functions
+  implement `pic_post_filter`).
+- `902ef6d`: revision rule 6 (wording the reviewer suggests is a
+  proposal, check it against the source before using it) and, for
+  UPPER_CASE registers and macros in Accuracy issues, every use with its
+  enclosing function.
+
+Tests: `test_revision_grounding.py`, `test_revision_hook_impls.py`,
+`test_revision_suggestion_and_macros.py`.
+
+**Canaries.** Both started from the same pre-hand-fix ch24 draft, on
+`framework`, in improve mode:
+
+| run | code | grades | outcome | the `GICC_IAR` claim |
+|---|---|---|---|---|
+| baseline (zbook) | before `ae75afe` | 7, 7, 7, 7 | UNVERIFIED | present |
+| canary 1 | `ae75afe` | 6, 6, 8 | approved, fact-check clean | present, reworded to the reviewer's version |
+| canary 2 | `902ef6d` | 7, 7, 8 | approved, fact-check clean | present, unchanged |
+
+What the canaries show:
+
+- **Flagged contradictions now converge, and are settled from code.**
+  Neither canary repeated an earlier round's complaint. In canary 2,
+  revision 1 read the filter call site in `intr_event_handle()` before
+  rewriting the trapframe passage, and the "`IH_MPSAFE` is the only flag
+  drivers set deliberately" sentence was removed; the macro-use section
+  had listed its uses in `intr_event_add_handler()` and
+  `intr_event_execute_handlers()`.
+- **Both approvals certified a false mechanism claim.** The draft says
+  the GIC hooks acknowledge "by reading `GICC_IAR`", which "clears the
+  active state" and is "the arm64 equivalent of `pic_eoi_source()`". The
+  hooks *write* the End Of Interrupt register (`gic_icc_write(EOIR1, …)`
+  in `gic_v3_post_filter()`, `GICC_EOIR` in `sys/arm/arm/gic.c`);
+  `GICC_IAR` is read only in the dispatch loop (`gic.c:560`, `:624`,
+  `gic_v3.c:623`). In canary 1 the reviewer flagged the contradiction and
+  then **prescribed the wrong fix** ("a read of GICC_IAR on arm64"). The
+  writer adopted it verbatim and two later reviews passed it. This is the
+  "hallucinates the very gloss it demands" failure from the section above,
+  now with a false approval at the end. In canary 2 no review flagged the
+  passage at all, so no grounding was ever built for it. ch12 shows the
+  same shape: it graded 8/8 while claiming `static` functions "cannot be
+  probed at all"; `dtrace -l` on the build host lists
+  `fbt:kernel:g_disk_start:entry` and `fbt:kernel:g_io_check:entry`.
+- **The mention list can over-propagate.** Canary 1's writer copied the
+  EOI gloss into four places instead of making them agree; review 2
+  noted the repetition.
+- **Reviewer noise is visible on the same input.** Both canaries' first
+  review graded the same starting draft: canary 1 gave 6/8 and flagged the `GICC_IAR`
+  passage, canary 2 gave 7/8 and did not. One run per arm, and the
+  baseline ran on another endpoint, so the grade differences above are
+  not evidence of anything by themselves.
+
+**Outcome.** ch24 ships hand-corrected, with its UNVERIFIED banner
+replaced by a review-history note (`1dd90af` makes improve mode strip
+that note; with no banner, improve mode skips the chapter). ch12's
+DTrace paragraphs were corrected by hand, with the evidence from
+`dtrace -l` and `dtrace -lv`. Both are in AI-doc `6a5e38872342`.
+
+**Open.** Grounding the revision only helps with what a review flags. An
+8/8 approval with a clean fact-check is not evidence that a chapter's
+mechanism claims (which code reads, writes or sets what) are true. This
+is the same class as Step 4 above, one level down: the claim names
+real symbols, so every existence verifier passes. Directions, none
+prototyped:
+
+- **Pre-review register-access check.** Find sentences that pair an
+  UPPER_CASE register name with "read"/"write"/"clears"/"sets", and
+  compare them with the accessor at each use (`gic_c_read_4` versus
+  `gic_c_write_4`, `gic_icc_read` versus `gic_icc_write`). This would
+  have caught the `GICC_IAR` claim deterministically.
+- **Give the reviewer the same grounding**, keyed on the names the draft
+  uses in its mechanism sections rather than on issues the reviewer has
+  not raised yet. It costs reviewer context on every round.
+- **Measure before trusting any of it.** Rerun from the same draft
+  several times per arm, on one endpoint, before reading grades.
+
 ---
 
 ## What "improve coverage" can mean
+
 
 There are several axes, and they pull in different directions. "More
 chapters" is only one of them — and not necessarily the best.
