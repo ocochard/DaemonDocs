@@ -4997,6 +4997,59 @@ def _draft_mentions(draft: str, names: List[str]) -> str:
     return "\n".join(out)
 
 
+# Where a quoted file is built. ch24 canary 3 (2026-12-10): with only
+# GICC_IAR's uses in sys/arm/arm/gic.c to go on, the reviewer called it
+# "the 32-bit ARM driver" and the writer adopted that. files.arm64 builds
+# it as `standard`. Placement comes from sys/conf/files* and the module
+# Makefiles (the same `.PATH` mapping the fbt check uses).
+_CONF_PLACEMENT_CACHE: Dict[str, Dict[str, List[str]]] = {}
+_CONF_KEYWORDS = ("compile-with", "dependency", "no-obj", "no-implicit-rule",
+                  "before-depend", "clean", "local", "warning", "obj-prefix")
+
+
+def _conf_placement(src_root: str) -> Dict[str, List[str]]:
+    """sys-relative path -> ["standard on arm64", "optional gic on arm"]."""
+    if src_root in _CONF_PLACEMENT_CACHE:
+        return _CONF_PLACEMENT_CACHE[src_root]
+    out: Dict[str, List[str]] = {}
+    conf = os.path.join(src_root, "sys", "conf")
+    for f in sorted(glob.glob(os.path.join(conf, "files*"))):
+        base = os.path.basename(f)
+        arch = base.partition(".")[2] or "every architecture"
+        try:
+            with open(f, errors="replace") as fh:
+                text = fh.read().replace("\\\n", " ")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if not line or line[0] in " \t#":
+                continue
+            toks = line.split()
+            if len(toks) < 2 or not toks[0].endswith(".c"):
+                continue
+            rest = []
+            for t in toks[1:]:
+                if t in _CONF_KEYWORDS or t.startswith('"'):
+                    break
+                rest.append(t)
+            out.setdefault(toks[0], []).append(
+                f"{' '.join(rest)[:40]} on {arch}")
+    _CONF_PLACEMENT_CACHE[src_root] = out
+    return out
+
+
+def _build_placement(rel: str, src_root: str) -> str:
+    """How the file at `rel` (relative to src_root) is built, or ""."""
+    sys_rel = rel[4:] if rel.startswith("sys/") else rel
+    where = list(_conf_placement(src_root).get(sys_rel, ()))
+    _in_kernel, by_src = _fbt_build_map(src_root)
+    mods = sorted({kmod for kmod, dirs in
+                   by_src.get(os.path.basename(sys_rel), ())
+                   if dirs is not None and os.path.dirname(sys_rel) in dirs})
+    where += [f"module {m}" for m in mods]
+    return "; ".join(where)
+
+
 def _function_excerpts(names: List[str], src_root: str,
                        extra_search_dirs: Optional[List[str]] = None,
                        max_funcs: int = _GROUND_MAX_FUNCS,
@@ -5074,7 +5127,9 @@ def _function_body_excerpt(path: str, lineno: int, src_root: str) -> str:
         body = body[:_GROUND_MAX_BODY_LINES] + [
             f"/* ... {last - cut} more lines: read_freebsd_source("
             f"path='{rel}', start_line={cut + 1}) */"]
-    return f"{rel}:{start + 1}:\n```c\n" + "\n".join(body) + "\n```"
+    built = _build_placement(rel, src_root)
+    head = f"{rel}:{start + 1}:" + (f" (built: {built})" if built else "")
+    return head + "\n```c\n" + "\n".join(body) + "\n```"
 
 
 # Hooks: a reviewer names the method (`post_filter`, `pic_eoi_source`),
@@ -5231,6 +5286,15 @@ def _macro_uses(names: List[str], draft: str, src_root: str,
         more = len(uses) - max_uses
         if more > 0:
             rows.append(f"  - ... and {more} more")
+        shown = []
+        for path, _l, _t in uses[:max_uses]:
+            rel = os.path.relpath(path, src_root)
+            if rel not in shown:
+                shown.append(rel)
+        for rel in shown:
+            built = _build_placement(rel, src_root)
+            if built:
+                rows.append(f"  - {rel} is built: {built}")
         blocks.append(f"- `{n}`:\n" + "\n".join(rows))
     return "\n".join(blocks)
 
