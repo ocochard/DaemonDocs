@@ -3019,6 +3019,7 @@ Tests: `test_revision_grounding.py`, `test_revision_hook_impls.py`,
 | canary 1 | `ae75afe` | 6, 6, 8 | approved, fact-check clean | present, reworded to the reviewer's version |
 | canary 2 | `902ef6d` | 7, 7, 8 | approved, fact-check clean | present, unchanged |
 | canary 3 | `885ee56` | 6, 7, 7, 7 | UNVERIFIED, fact-check clean | present, plus a new false claim (see below) |
+| canary 4 | `39a5f8e` | 7, 7, 8 | approved, fact-check clean | present, register name removed (see below) |
 
 What the canaries show:
 
@@ -3122,10 +3123,40 @@ real symbols, so every existence verifier passes. Directions:
   Net: source in either prompt makes both models find more real defects,
   but when the right explanation needs a fact the excerpts do not carry,
   both supply one and pass it on. Kept for now; one run is not evidence
-  of a net gain. Open: the anti-leak instruction, and build placement
-  (`sys/conf/files*`) for files the excerpts quote.
+  of a net gain.
+
+  **Follow-ups, shipped and measured (canary 4, 2026-12-10).** `a4b9848`
+  adds revision rule 7 (the review and the grounding sections are working
+  notes; never cite them in the chapter). `39a5f8e` tags every quoted file
+  with where it is built, from `sys/conf/files*` and module Makefiles
+  ("sys/arm/arm/gic.c is built: optional gic on arm; standard on arm64").
+  Canary 4 was approved 8/8:
+  - Rule 7 held: no grounding wording in the chapter.
+  - "32-bit" stayed out of the chapter but not out of the review. The
+    placement line reached the prompts 40 times, and review 1 still
+    called gic.c "the 32-bit GIC driver".
+  - Review 1 flagged the `GICC_IAR` sentence again, for the wrong reason
+    (architecture), and explicitly endorsed the false part: "that
+    pre_ithread acknowledges so the core is not left holding an active
+    priority ... is fine and should stay." The writer dropped the register
+    name and kept the claim that the IAR read "clears the active state"
+    and is "the arm64 equivalent of `pic_eoi_source()`". The approved text
+    is cleaner and just as wrong.
+
 - **Measure before trusting any of it.** Rerun from the same draft
   several times per arm, on one endpoint, before reading grades.
+
+**Conclusion after four canaries.** Each fix removed the side effect it
+targeted: non-converging contradictions, leaked pipeline wording, the
+invented "32-bit" claim reaching the text. None fixed the error itself,
+which is a matter of meaning (the IAR read acknowledges and marks the
+interrupt active; the EOIR write in `post_filter` and `pre_ithread`
+ends it). No grounding block states that, because grep surfaces where
+names are used, not what the code does, and both models kept supplying
+the wrong meaning; three of four runs approved it. No further
+deterministic fix is known for this class. For claims about what code
+does at this level, an approval is not evidence: ch24 ships hand-fixed
+with a review note, and that remains the only correct version.
 
 ---
 
